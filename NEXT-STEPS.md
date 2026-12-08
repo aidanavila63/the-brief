@@ -10,7 +10,7 @@ Do these in order. Each step says what success looks like.
    Success: the save icon stops spinning with no red error bar.
 
 3. **Run `setUpTriggers`** (function picker at the top → Run).
-   Success: the log ends with "Sorting every 1 hour" and lists the morning, evening, weekly and sorting triggers.
+   Success: the log lists "every 1 h sortInbox (mode: on)" plus the morning, evening and Sunday triggers.
 
 4. **Run `previewSort`** once.
    Success: the log lists what *would* be filed — check nothing important is headed for Db/Promos or Db/Updates. If something is, add the sender to **Settings → People → Always show mail from** in the app.
