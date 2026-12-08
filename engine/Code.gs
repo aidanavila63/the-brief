@@ -3293,7 +3293,7 @@ function captureAddress() {
 }
 
 function captureForwarded() {
-  const threads = GmailApp.search('deliveredto:' + captureAddress() + ' -label:Db/Captured newer_than:14d', 0, 30);
+  const threads = GmailApp.search('(deliveredto:' + captureAddress() + ' OR to:' + captureAddress() + ') -label:Db/Captured -in:sent newer_than:14d', 0, 30);
   if (!threads.length) return 0;
   const captured = labelFor('Db/Captured');
   let made = 0;
