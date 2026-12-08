@@ -86,7 +86,16 @@ export async function assertParent(pageId, allowed) {
 
 /* ---------- settings ---------- */
 
+/* Settings change rarely; a warm function reuses them for a minute */
+let SETTINGS_CACHE = null, SETTINGS_AT = 0;
+export function forgetSettings() { SETTINGS_CACHE = null; }
 export async function settingsMap() {
+  if (SETTINGS_CACHE && Date.now() - SETTINGS_AT < 60 * 1000) return SETTINGS_CACHE;
+  const fresh = await settingsMapUncached();
+  SETTINGS_CACHE = fresh; SETTINGS_AT = Date.now();
+  return fresh;
+}
+async function settingsMapUncached() {
   const rows = await queryAll(DB.settings);
   const out = {};
   rows.forEach(p => {
@@ -99,6 +108,7 @@ export async function settingsMap() {
 }
 
 export async function upsertSetting(name, { value, number } = {}) {
+  SETTINGS_CACHE = null;
   const r = await notion(`databases/${DB.settings}/query`, 'POST', {
     filter: { property: 'Name', title: { equals: name } }, page_size: 1
   });

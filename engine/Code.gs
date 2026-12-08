@@ -1024,7 +1024,7 @@ function getInbox() {
 /* ═══════════════════════ notion ═══════════════════════ */
 
 function notion(path, method, body) {
-  const res = UrlFetchApp.fetch('https://api.notion.com/v1/' + path, {
+  const call = () => UrlFetchApp.fetch('https://api.notion.com/v1/' + path, {
     method: method || 'get',
     contentType: 'application/json',
     headers: {
@@ -1034,6 +1034,12 @@ function notion(path, method, body) {
     payload: body ? JSON.stringify(body) : null,
     muteHttpExceptions: true
   });
+  let res = call();
+  // Notion allows about 3 requests a second; one patient retry covers a burst
+  if (res.getResponseCode() === 429 || res.getResponseCode() >= 500) {
+    try { Utilities.sleep(1500); } catch (e) {}
+    res = call();
+  }
   const code = res.getResponseCode();
   if (code >= 300) throw new Error('Notion ' + code + ': ' + res.getContentText().slice(0, 300));
   return JSON.parse(res.getContentText());
@@ -2663,6 +2669,28 @@ function attentionRowForThread(threadId) {
   } catch (e) { Logger.log('attention lookup failed: ' + e); return null; }
 }
 
+/* the Attention rows for many threads at once: one query per 50 ids */
+function attentionRowsForThreads(ids) {
+  const out = {};
+  const list = ids.filter(Boolean);
+  for (let i = 0; i < list.length; i += 50) {
+    const chunk = list.slice(i, i + 50);
+    notionAll(`databases/${CFG.db.attention}/query`, {
+      filter: { or: chunk.map(id => ({ property: 'ThreadId', rich_text: { equals: String(id) } })) }
+    }).forEach(p => {
+      const tid = txt(p.properties.ThreadId);
+      if (!tid || out[tid]) return;
+      out[tid] = {
+        id: p.id,
+        status: ((p.properties.Status || {}).select || {}).name || '',
+        msgCount: (p.properties.MsgCount || {}).number || 0,
+        clearedAt: ((p.properties['Cleared at'] || {}).date || {}).start || ''
+      };
+    });
+  }
+  return out;
+}
+
 /* file anything new, and clear anything you've since answered or that has expired */
 function syncAttention(classified, noiseIds) {
   let open = [];
@@ -2723,10 +2751,11 @@ function syncAttention(classified, noiseIds) {
   // acknowledged, replied to, or let expire does not come back just for
   // still sitting in the 2-day inbox window; it comes back only when a new
   // message means there's genuinely something new to look at.
+  const known = safe(() => attentionRowsForThreads(classified.filter(c => c.tier && c.tier !== 'Good to see').map(c => c.id)), null);
   classified.forEach(c => {
     if (!c.tier || c.tier === 'Good to see') return;
 
-    const existing = attentionRowForThread(c.id);
+    const existing = known ? (known[c.id] || null) : attentionRowForThread(c.id);
     const props = {
       Name:   { title: [{ text: { content: String(c.subject || '(no subject)').slice(0, 190) } }] },
       Tier:   { select: { name: c.tier } },
@@ -3370,8 +3399,12 @@ function sortInbox() {
       return;
     }
     const preview = mode === 'preview';
-    const days = PROP.getProperty('SORT_FIRST_DONE') ? 2 : 14;
-    const scope = 'in:inbox newer_than:' + days + 'd';
+    // only threads with a message since the last run (10 minutes overlap),
+    // instead of re-reading two days of inbox every hour
+    const last = Number(PROP.getProperty('SORT_LAST_EPOCH') || 0);
+    const startedEpoch = Math.floor(Date.now() / 1000);
+    const scope = !PROP.getProperty('SORT_FIRST_DONE') ? 'in:inbox newer_than:14d'
+      : (last && startedEpoch - last < 3 * 86400) ? 'in:inbox after:' + (last - 600) : 'in:inbox newer_than:2d';
     const threads = GmailApp.search(scope, 0, 300);
     Logger.log(preview ? '=== PREVIEW — nothing will change ===' : '=== sorting %s threads ===', threads.length);
     const out = sortThreads(threads, scope, preview);
@@ -3379,6 +3412,7 @@ function sortInbox() {
     Logger.log('left alone: %s', JSON.stringify(out.skipped));
     if (!preview) {
       PROP.setProperty('SORT_FIRST_DONE', '1');
+      PROP.setProperty('SORT_LAST_EPOCH', String(startedEpoch));
       recordSort(out.tally);
     }
     safe(hiringWatch, null);
@@ -3766,7 +3800,10 @@ function undoSortLabel(name) {
  * of mail for hiring language and pushes any new one straight away.
  */
 function hiringWatch() {
-  const threads = GmailApp.search('newer_than:1d -in:sent -category:promotions -category:social', 0, 50);
+  const last = Number(PROP.getProperty('HIRING_LAST_EPOCH') || 0), nowEpoch = Math.floor(Date.now() / 1000);
+  const since = (last && nowEpoch - last < 86400) ? 'after:' + (last - 600) : 'newer_than:1d';
+  const threads = GmailApp.search(since + ' -in:sent -category:promotions -category:social', 0, 50);
+  PROP.setProperty('HIRING_LAST_EPOCH', String(nowEpoch));
   if (!threads.length) return;
   let seen = {};
   try { seen = JSON.parse(PROP.getProperty('HIRING_SEEN') || '{}'); } catch (e) {}
@@ -3805,10 +3842,13 @@ function refreshTodayEvents() {
   try { payload = JSON.parse(txt(page.properties.Payload)); } catch (e) { return; }
   const start = new Date(now); start.setHours(0, 0, 0, 0);
   const end = new Date(now); end.setHours(23, 59, 59, 999);
-  payload.events = getEvents(start, end).map(e => ({
+  const todays = getEvents(start, end);
+  const events = todays.map(e => ({
     title: e.title, start: e.start, end: e.end, allDay: e.allDay, where: e.where, calendar: e.calendar
   }));
-  payload.acts = buildActs(getEvents(start, end));
+  if (JSON.stringify(events) === JSON.stringify(payload.events || [])) return;   // nothing new: no write
+  payload.events = events;
+  payload.acts = buildActs(todays);
   payload.eventsAt = Utilities.formatDate(now, CFG.tz, "yyyy-MM-dd'T'HH:mm:ssXXX");
   const json = JSON.stringify(payload);
   const chunks = [];

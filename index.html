@@ -581,9 +581,13 @@ const d = e.data || {};
 if(d.type==='open' && d.url){ try{ const v = new URL(d.url, location.origin).searchParams.get('view'); if(v){ DAY=null; goTab(v); } }catch(err){} }
 });
 let CATS = null;   // {refTopics, infoCats} — read live from Notion's schema, loaded once at boot
+/* rarely-changing lists: shown from the phone at once, refreshed every 6 hours */
+function kept(key, maxAgeMs){ const c = cacheLoad(key); return c && (Date.now() - c.at < maxAgeMs) ? c.v : null; }
 async function loadCats(){
-try{ CATS = await api('categories'); }
-catch(e){ CATS = null; }   // the hardcoded fallback arrays cover this case
+const c = kept('cats', 6*3600*1000);
+if(c){ CATS = c; if(TAB==='db' || TAB==='info') render(); return; }
+try{ CATS = await api('categories'); cacheSave('cats', CATS); }
+catch(e){ CATS = (cacheLoad('cats')||{}).v || null; }   // the hardcoded fallback arrays cover this case
 if(TAB==='db' || TAB==='info') render();
 }
 let PROJECTS = null;   // Active/Waiting-on-them projects, loaded once at boot
@@ -594,8 +598,10 @@ if(TAB==='tasks') render();
 }
 let CONTACTS = null;   // Reference entries with a phone number, loaded once at boot
 async function loadContacts(){
-try{ CONTACTS = (await api('contactsWithPhone')).contacts || []; }
-catch(e){ CONTACTS = []; }
+const c = kept('contacts', 6*3600*1000);
+if(c){ CONTACTS = c; if(TAB==='today') render(); return; }
+try{ CONTACTS = (await api('contactsWithPhone')).contacts || []; cacheSave('contacts', CONTACTS); }
+catch(e){ CONTACTS = ((cacheLoad('contacts')||{}).v) || []; }
 if(TAB==='today') render();
 }
 function phoneFor(name){

@@ -37,6 +37,14 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - Engine: "Before payday" line listing renewals with a cost that fall before the next payday.
 - Repo: README, `engine/.clasp.json.example` + `.claspignore` for one-command engine pushes.
 
+## 8 Dec 2026 — round 7 (optimisation)
+- Hourly sort reads only threads with mail since its last run (`after:<epoch>`, 10 min overlap; falls back to 2 days if the last run is over 3 days old) instead of re-reading two days of inbox every hour. Hiring watch the same.
+- Brief: Attention rows for all the day's threads in one Notion query (per 50) instead of one per email — 45 → 36 Notion calls per brief on the fixture day, more on busy days.
+- Hourly schedule refresh skips the Notion write when the calendar hasn't changed.
+- Engine Notion calls retry once after 1.5 s on 429/5xx.
+- Server: Settings cached 60 s per warm function, cleared on any settings write.
+- App: categories and contacts kept on the phone for 6 h (2 fewer calls per open).
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

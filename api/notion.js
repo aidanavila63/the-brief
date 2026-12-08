@@ -1,6 +1,6 @@
 import {
   DB, TZ, bare, txt, sel, msel, dat, notion, queryAll, assertParent, settingsMap,
-  upsertSetting, torontoDate, checkAuth, sessionCookie, spendLimited, guessGate, safeEqual
+  upsertSetting, torontoDate, checkAuth, sessionCookie, spendLimited, guessGate, safeEqual, forgetSettings
 } from './_lib.js';
 
 const PROJECT_STAGES = ['Not started','Applied','Screening','Testing','Interview','References','Medical','Offer','In progress','Blocked','Closed'];
@@ -695,6 +695,7 @@ const ACTIONS = {
   /* ---------- Settings ---------- */
 
   async config() {
+    forgetSettings();
     const rows = await queryAll(DB.settings);
     const settings = rows.map(p => ({
       id: p.id, name: txt(p.properties.Name), value: txt(p.properties.Value),
@@ -739,6 +740,7 @@ const ACTIONS = {
     if (number !== undefined && number !== '' && number !== null) props['Number value'] = { number: Number(number) };
     if (!Object.keys(props).length) throw new Error('nothing to change');
     await notion('pages/' + id, 'PATCH', { properties: props });
+    forgetSettings();
 
     let rescheduled = false;
     if (SCHEDULE_SETTING_NAMES.includes(name) && process.env.ENGINE_URL && process.env.ENGINE_SECRET) {

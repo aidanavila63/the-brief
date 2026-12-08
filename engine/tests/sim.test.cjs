@@ -75,7 +75,9 @@ function matches(p, f) {
   if (f.date) return f.date.equals !== undefined ? ((v || {}).date || {}).start === f.date.equals : true;
   return true;
 }
+const notionLog = [];
 function notionFetch(url, opt) {
+  notionLog.push((opt.method || 'get').toLowerCase() + ' ' + url.replace(/^.*\/v1\//, ''));
   const pathPart = url.match(/api\.notion\.com\/v1\/(.*)$/)[1], method = (opt.method || 'get').toLowerCase();
   const body = opt.payload ? JSON.parse(opt.payload) : {};
   let out, q;
@@ -134,8 +136,10 @@ const capThread = { id: 'cap1', tab: 'primary', capture: true, f: { subject: 'Fw
   getId: () => 'cap1', getFirstMessageSubject: () => 'Fwd: Parking pass renewals', isUnread: () => true,
   getMessages: () => [capMsg], addLabel: l => { l.threads.cap1 = capThread; }, moveToArchive: () => { archived.cap1 = true; } };
 const ALL = threads.concat([capThread]);
+const searches = [];
 const GmailApp = {
   search: (q, a, b) => {
+    searches.push(q);
     if (/\+brief@/.test(q)) return labels['Db/Captured'] && labels['Db/Captured'].threads.cap1 ? [] : [capThread];
     if (/in:sent/.test(q)) return [];
     if (/is:starred|rfc822msgid/.test(q)) return [];
@@ -232,7 +236,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, billsBeforePayday, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
+vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, billsBeforePayday, refreshTodayEvents, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
 const E = ctx.E;
 ME = E.CFG.email;
 
@@ -247,7 +251,11 @@ const run = (name, fn) => { try { fn(); ok(true, name); } catch (e) { fail++; co
 const rowsIn = db => Object.values(pages).filter(p => bareId(p.parent.database_id) === db);
 
 /* 1. morning brief */
+const n0 = notionLog.length;
 run('morning brief runs', () => E.morningBrief());
+const attnQueries = notionLog.slice(n0).filter(x => x.indexOf('357ea813ea2046959e0ab824ec564482/query') >= 0).length;
+ok(attnQueries <= 4, 'attention looked up in a few queries, not one per email: ' + attnQueries);
+ok(notionLog.length - n0 < 120, 'a whole brief takes under 120 Notion calls: ' + (notionLog.length - n0));
 const m1 = mails[mails.length - 1] || {};
 const body1 = m1.htmlBody || '';
 ok(/^Today · /.test(m1.subject || ''), 'morning email sent: ' + m1.subject);
@@ -287,7 +295,10 @@ ok(labels['Db/Work'] && Object.keys(labels['Db/Work'].threads).length >= 5, 'wor
 ok(labels['Db/Work'] && Object.keys(labels['Db/Work'].threads).every(id => !archived[id]), 'work mail kept in the inbox');
 const fwb = threads.find(t => /firefighterswithoutborders/.test(t.f.from));
 ok(!archived[fwb.id] && !Object.values(labels).some(l => l.threads[fwb.id]), 'VIP mail never touched');
+const s0 = searches.length;
 run('second sort runs', () => E.sortInbox());
+ok(searches.slice(s0).some(q => /^in:inbox after:\d+/.test(q)), 'the next hourly sort only reads mail since the last run');
+ok(searches.slice(s0).some(q => /^after:\d+ -in:sent/.test(q)), 'the hiring check only reads new mail');
 ok(Object.values(pages).filter(p => txtOf(p.properties.Name) === 'Parking pass renewals').length === 1, 'capture is not repeated');
 
 /* 4. email buttons */
@@ -405,6 +416,13 @@ pageOf(REN, { Name: { title: [{ text: { content: 'Car insurance' } }] }, Active:
 let bp;
 run('bills before payday', () => { bp = E.billsBeforePayday(new Date().toISOString().slice(0, 10)); });
 ok(bp && /Before payday/.test(bp.line) && bp.total === 165, 'line lists both bills and the total: ' + (bp && bp.line));
+
+/* 11. the hourly schedule refresh skips the write when nothing changed */
+const todayRow = rowsIn('c82bdcc406554a0eb6e85c2b64e30817').find(p => txtOf(p.properties.Name) === new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10)) || todayRows[0];
+const w0 = notionLog.filter(x => x.indexOf('patch pages/' + todayRow.id) === 0).length;
+run('schedule refresh x2', () => { E.refreshTodayEvents(); E.refreshTodayEvents(); });
+const w1 = notionLog.filter(x => x.indexOf('patch pages/' + todayRow.id) === 0).length;
+ok(w1 - w0 <= 1, 'unchanged schedule is not rewritten: ' + (w1 - w0) + ' write(s)');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
