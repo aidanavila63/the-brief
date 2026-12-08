@@ -4,6 +4,12 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "web-push": "^3.6.7"
+    "web-push": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node engine/tests/rules.test.cjs && node --check api/_lib.js && node --check api/notion.js && node --check api/push.js && node --check api/health.js && node --check api/version.js && node --check sw.js"
   }
 }

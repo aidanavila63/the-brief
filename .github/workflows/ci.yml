@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - name: Engine rules (59 real inboxes)
+        run: node engine/tests/rules.test.cjs
+      - name: Server checks
+        run: node tests/api.test.mjs
+      - name: Syntax
+        run: |
+          for f in api/*.js sw.js; do node --check "$f"; done
+          sed -n '/^<script>/,/^<\/script>/p' index.html | sed '1d;$d' > /tmp/app.js && node --check /tmp/app.js

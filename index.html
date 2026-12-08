@@ -9,6 +9,8 @@
 <meta name="apple-mobile-web-app-title" content="The Brief">
 <meta name="theme-color" content="#0E1216">
 <link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
 <title>The Brief</title>
 <style>
 :root{--bg:#0E1216;--card:#161C21;--card2:#1D242A;--line:#283138;--text:#E6EBEF;--dim:#8A97A2;--faint:#5A6670;--accent:#E9A94A;--alert:#E0705A}
@@ -217,13 +219,30 @@ a{color:var(--accent);text-decoration:none}
 #gate .btn{width:100%;max-width:240px}
 .err{color:var(--alert);font-size:13.5px;margin-top:16px;line-height:1.5}
 .spin{color:var(--faint);font-size:14px;padding:34px 0;text-align:center}
+/* round 1, Dec 2026 */
+#toasts{position:fixed;left:12px;right:12px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:40;display:flex;flex-direction:column;gap:8px;pointer-events:none}
+.toast{pointer-events:auto;display:flex;align-items:center;gap:12px;background:#222A31;border:1px solid var(--line);color:var(--text);border-radius:12px;padding:12px 14px;font-size:14px;line-height:1.35;box-shadow:0 8px 24px rgba(0,0,0,.35);animation:tin .18s ease-out}
+.toast.err{border-color:var(--alert)}
+.toast span{flex:1}
+.toast button{border:none;background:none;color:var(--accent);font-weight:700;font-size:14px;padding:6px 4px;min-height:36px}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.bar{background:var(--card2);color:var(--dim);font-size:13px;text-align:center;padding:9px 14px;margin:0 16px 12px;border-radius:10px}
+.bar button{border:none;background:none;color:var(--accent);font-weight:700;font-size:13px;padding:4px 6px}
+.acts-mini{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.acts-mini button{border:1px solid var(--line);background:none;color:var(--dim);font-size:12px;font-weight:600;border-radius:8px;padding:6px 10px;min-height:32px}
+.acts-mini button:active{background:var(--card2)}
+.statusgrid{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px;margin-top:10px}
+.statusgrid b{color:var(--dim);font-weight:500}
+.statusgrid .bad{color:var(--alert)}
+.box{min-width:26px;min-height:26px}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}}
 </style>
 </head>
 <body>
 <div id="gate" style="display:none">
 <h1>The Brief</h1>
 <p>Enter your passcode</p>
-<input id="pass" type="password" placeholder="&bull;&bull;&bull;&bull;" autocomplete="off">
+<input id="pass" type="password" placeholder="&bull;&bull;&bull;&bull;" autocomplete="current-password" onkeydown="if(event.key==='Enter')unlock()">
 <button class="btn solid" onclick="unlock()">Open</button>
 <div class="err" id="gateErr"></div>
 </div>
@@ -232,7 +251,10 @@ a{color:var(--accent);text-decoration:none}
 <h1>The Brief</h1>
 <div class="date" id="today"></div>
 </header>
+<div id="offlineBar" class="bar" style="display:none"></div>
+<div id="updateBar" class="bar" style="display:none">A new version is ready &middot; <button onclick="location.reload()">Update</button></div>
 <main id="main"><div class="spin">Loading&hellip;</div></main>
+<div id="toasts" role="status" aria-live="polite"></div>
 <nav class="tabbar">
 <button data-tab="today" class="on">
 <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.2 5.2l1.4 1.4M17.4 17.4l1.4 1.4M18.8 5.2l-1.4 1.4M6.6 17.4l-1.4 1.4"/></svg><span class="badge"></span></span>
@@ -262,7 +284,35 @@ Settings
 </div>
 <script>
 const $ = s => document.querySelector(s);
-const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+/* links from mail and Notion only ever open as web pages — never javascript: */
+const safeUrl = u => { const v = String(u||'').trim(); return /^(https?:\/\/|\/|#|mailto:)/i.test(v) ? esc(v) : '#'; };
+
+/*
+ * Messages at the bottom of the screen in place of pop-up alerts, which
+ * freeze the app until dismissed. An undo function adds an Undo button.
+ */
+function toast(msg, opts){
+opts = opts || {};
+const box = document.getElementById('toasts'); if(!box) return;
+const el = document.createElement('div');
+el.className = 'toast' + (opts.error ? ' err' : '');
+const span = document.createElement('span'); span.textContent = String(msg && msg.message || msg || '');
+el.appendChild(span);
+let timer = null;
+const close = function(){ clearTimeout(timer); if(el.parentNode) el.parentNode.removeChild(el); };
+if(opts.undo){
+const b = document.createElement('button'); b.textContent = 'Undo';
+b.onclick = function(){ close(); try{ opts.undo(); }catch(e){} };
+el.appendChild(b);
+}
+const x = document.createElement('button'); x.textContent = '\u00d7'; x.setAttribute('aria-label','Dismiss'); x.onclick = close;
+el.appendChild(x);
+box.appendChild(el);
+while(box.children.length > 3) box.removeChild(box.firstChild);
+timer = setTimeout(close, opts.undo ? 6000 : (opts.error ? 7000 : 3000));
+}
+function oops(e){ toast(e, {error:true}); }
 
 /*
  * Shared icon set for module headers — small, line-based, 24x24 viewBox,
@@ -305,7 +355,7 @@ async function togglePin(id, pinned){
 try{
 await api('pinInfo', {id:id, pinned: pinned===1});
 INFO = null; loadInfo();
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 }
 
 function labelIco(text, key, meta){
@@ -396,7 +446,10 @@ try{ document.execCommand('copy'); }catch(e){}
 document.body.removeChild(ta);
 if(cb) cb();
 }
-let PASS = localStorage.getItem('db_pass') || '';
+/* The passcode is sent once to sign in; after that a 60-day cookie does it.
+   An older copy saved on this phone is used once to sign in, then removed. */
+let PASS = '';
+let LEGACY_PASS = (function(){ try{ return localStorage.getItem('db_pass') || ''; }catch(e){ return ''; } })();
 /*
  * Local, per-device preferences — never synced to Notion, since these are
  * about how this phone displays things, not facts about Aidan's life.
@@ -469,10 +522,23 @@ saveSectionPrefs(p);
 render();
 }
 
+const VIEWS = {today:'today', tasks:'tasks', log:'log', info:'info', db:'db', database:'db', set:'set', settings:'set'};
 let D = null, TAB = (function(){
+try{ const v = new URLSearchParams(location.search).get('view'); if(v && VIEWS[v]) return VIEWS[v]; }catch(e){}
 try{ if(localStorage.getItem('pref:remembertab')==='1') return localStorage.getItem('pref:lasttab') || 'today'; }catch(e){}
 return 'today';
 })(), busy = false;
+function goTab(tab){
+if(!VIEWS[tab]) return;
+TAB = VIEWS[tab];
+document.querySelectorAll('.tabbar button').forEach(function(b){ b.classList.toggle('on', b.dataset.tab===TAB); });
+if(D) render();
+window.scrollTo(0,0);
+}
+if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', function(e){
+const d = e.data || {};
+if(d.type==='open' && d.url){ try{ const v = new URL(d.url, location.origin).searchParams.get('view'); if(v){ DAY=null; goTab(v); } }catch(err){} }
+});
 let CATS = null;   // {refTopics, infoCats} — read live from Notion's schema, loaded once at boot
 async function loadCats(){
 try{ CATS = await api('categories'); }
@@ -513,26 +579,61 @@ return out.sort();
 
 async function api(action, args){
 args = args || {};
-const r = await fetch('/api/notion', {
-method:'POST',
-headers:{'Content-Type':'application/json','x-passcode':PASS},
-body: JSON.stringify(Object.assign({action:action}, args))
-});
-const j = await r.json();
-if(!r.ok) throw new Error(j.error || ('HTTP '+r.status));
+const headers = {'Content-Type':'application/json'};
+if(PASS) headers['x-passcode'] = PASS;
+let r;
+try{
+r = await fetch('/api/notion', {method:'POST', headers:headers, credentials:'same-origin',
+body: JSON.stringify(Object.assign({action:action}, args))});
+}catch(e){
+const err = new Error("You're offline \u2014 that didn't reach Notion"); err.offline = true; throw err;
+}
+let j = {};
+try{ j = await r.json(); }catch(e){}
+if(!r.ok){ const err = new Error(j.error || ('HTTP '+r.status)); err.status = r.status; throw err; }
 return j;
 }
 
-function unlock(){
-PASS = $('#pass').value.trim();
-localStorage.setItem('db_pass', PASS);
-$('#gateErr').textContent = '';
-boot();
+async function signIn(code){
+PASS = code;
+try{ await api('login'); }
+finally{ PASS = ''; }
+try{ localStorage.removeItem('db_pass'); }catch(e){}
+LEGACY_PASS = '';
 }
 
+async function unlock(){
+const code = $('#pass').value.trim();
+if(!code) return;
+$('#gateErr').textContent = '';
+try{ await signIn(code); $('#pass').value=''; boot(); }
+catch(e){ $('#gateErr').textContent = /wrong passcode/i.test(e.message) ? 'That passcode is wrong.' : e.message; }
+}
+
+/* the last good copy, so the app still opens with no signal */
+function cacheSave(key, val){ try{ localStorage.setItem('cache:'+key, JSON.stringify({at:Date.now(), v:val})); }catch(e){} }
+function cacheLoad(key){ try{ return JSON.parse(localStorage.getItem('cache:'+key)||'null'); }catch(e){ return null; } }
+function showOffline(at){
+const b = $('#offlineBar'); if(!b) return;
+if(!at){ b.style.display='none'; return; }
+b.textContent = "Offline \u2014 showing what was saved " + new Date(at).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+b.style.display='block';
+}
+
+let BOOTED_DATE = null, HIDDEN_AT = 0, BUILD = null;
 async function boot(){
 try{
+if(LEGACY_PASS){ try{ await signIn(LEGACY_PASS); }catch(e){ LEGACY_PASS=''; try{ localStorage.removeItem('db_pass'); }catch(err){} } }
+try{
 D = await api('bootstrap');
+cacheSave('boot', D); showOffline(null);
+}catch(e){
+const c = e.offline ? cacheLoad('boot') : null;
+if(!c) throw e;
+D = c.v; showOffline(c.at);
+}
+BOOTED_DATE = D.date;
+restoreNoteDraft();
 applyAccent();
 loadCats();
 loadProjects();
@@ -545,42 +646,86 @@ render();
 }catch(e){
 $('#app').style.display='none';
 $('#gate').style.display='block';
-if(PASS) $('#gateErr').textContent = /passcode/i.test(e.message) ? 'That passcode is wrong.' : e.message;
+$('#gateErr').textContent = e.status===401 ? '' : e.message;
 }
 }
 
-function optimistic(mutate, action, args){
+/* coming back to the app: fresh data if it's been a while or the day changed */
+function localIso(){ const d=new Date(), p=n=>(n<10?'0':'')+n; return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()); }
+document.addEventListener('visibilitychange', function(){
+if(document.hidden){ HIDDEN_AT = Date.now(); return; }
+if(!D) return;
+checkVersion();
+const newDay = BOOTED_DATE && localIso() !== BOOTED_DATE;
+if(newDay || Date.now() - HIDDEN_AT > 5*60*1000){
+DAY = null; WX = newDay ? null : WX; HIST = newDay ? null : HIST;
+if(newDay){ NOTE_DRAFT = null; }
+api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); render(); }).catch(function(){});
+}
+});
+window.addEventListener('online', function(){ if(D) api('bootstrap').then(function(d){ D=d; cacheSave('boot', d); showOffline(null); render(); }).catch(function(){}); });
+
+async function checkVersion(){
+try{
+const r = await fetch('/api/version', {cache:'no-store'});
+const j = await r.json();
+if(!BUILD){ BUILD = j.build; return; }
+if(j.build && j.build !== BUILD) $('#updateBar').style.display='block';
+}catch(e){}
+}
+
+/*
+ * The screen changes at once; the save goes in the background. Only if the
+ * save fails does the app reload from Notion to show the truth again.
+ */
+function refreshQuietly(){ return api('bootstrap').then(function(d){ D = d; cacheSave('boot', d); render(); }).catch(function(){}); }
+function optimistic(mutate, action, args, after){
 try{ mutate(); render(); }catch(e){}
-api(action, args)
-.then(function(){ return api('bootstrap'); })
-.then(function(d){ D = d; render(); })
-.catch(function(e){ alert(e.message); boot(); });
+return api(action, args)
+.then(function(r){ cacheSave('boot', D); if(after) after(r); return r; })
+.catch(function(e){ oops(e.message); refreshQuietly(); });
 }
 
 async function act(action, args){
 if(busy) return; busy = true;
-try{ await api(action, args); D = await api('bootstrap'); render(); }
-catch(e){ alert(e.message); }
+try{ await api(action, args); D = await api('bootstrap'); cacheSave('boot', D); render(); }
+catch(e){ oops(e.message); }
 busy = false;
 }
 
+/* habit taps queue up and say exactly on or off, so fast double-taps can't cross */
+let HABIT_QUEUE = Promise.resolve();
 function toggleHabit(id){
-optimistic(function(){
-D.habits.forEach(function(h){ if(h.id===id) h.done = !h.done; });
-}, 'toggleHabit', {habitId:id, date:D.date});
+let want = true;
+try{ D.habits.forEach(function(h){ if(h.id===id){ h.done = !h.done; want = h.done; } }); render(); }catch(e){}
+const date = D.date;
+HABIT_QUEUE = HABIT_QUEUE.then(function(){
+return api('toggleHabit', {habitId:id, date:date, on:want}).then(function(){ cacheSave('boot', D); HIST = null; })
+.catch(function(e){ oops(e.message); refreshQuietly(); });
+});
 }
 
 function completeTask(id){
+const t = (D.open||[]).filter(function(x){ return x.id===id; })[0];
 optimistic(function(){
 D.open = D.open.filter(function(t){ return t.id !== id; });
-}, 'setStatus', {id:id, status:'Done'});
+}, 'setStatus', {id:id, status:'Done'}, function(r){
+toast('Done' + (t ? ': ' + t.name : '') + (r && r.spawned ? ' \u2014 next one added' : ''), {undo:function(){
+api('undoDone', {id:id, spawned:r && r.spawned}).then(refreshQuietly).catch(function(e){ oops(e.message); });
+}});
+if(r && r.spawned) refreshQuietly();
+});
 }
 
 function binTask(id){
 optimistic(function(){
 D.open = D.open.filter(function(t){ return t.id !== id; });
 D.review = D.review.filter(function(t){ return t.id !== id; });
-}, 'dropTask', {id:id});
+}, 'dropTask', {id:id}, function(r){
+toast('Binned' + (r && r.subtasks ? ' with ' + r.subtasks + ' subtask' + (r.subtasks>1?'s':'') : ''), {undo:function(){
+api('restoreTask', {id:id}).then(refreshQuietly).catch(function(e){ oops(e.message); });
+}});
+});
 }
 
 // Needs Review's own Bin — deliberately not binTask/dropTask. Dismissing a
@@ -650,9 +795,15 @@ return D.habits.map(function(h){ return '<div class="row">'
 || '<div class="empty">No habits yet.</div>';
 }
 
+let DAY_LOADING = false;
 async function loadDay(){
-try{ DAY = await api('today'); }
-catch(e){ DAY = {error:e.message}; }
+if(DAY_LOADING) return; DAY_LOADING = true;
+try{ DAY = await api('today'); cacheSave('day', DAY); }
+catch(e){
+const c = e.offline ? cacheLoad('day') : null;
+DAY = c ? c.v : {error:e.message};
+}
+DAY_LOADING = false;
 if(TAB==='today'){ $('#main').innerHTML = viewToday(); scrollTimelineToNow(); }
 }
 
@@ -670,17 +821,49 @@ return '<div class="card '+(cls||'')+'">'
 + '<div style="height:10px"></div>' + body + '</div>';
 }
 
-function itemRows(items, linkKey){
-return (items||[]).map(function(i){
+function itemRows(items, linkKey, listKey){
+return (items||[]).map(function(i, n){
 const link = i[linkKey||'link'] || '';
 const title = esc(i.title || i.name || i.subject || '');
+const acts = listKey && (i.id || i.threadId)
+? '<div class="acts-mini">'
++ '<button onclick="attnAct(\''+listKey+'\','+n+',\'ack\')">Seen</button>'
++ '<button onclick="attnAct(\''+listKey+'\','+n+',\'snooze\')">Tomorrow</button>'
++ (i.sender ? '<button onclick="attnAct(\''+listKey+'\','+n+',\'mute\')">Mute sender</button>' : '')
++ '</div>' : '';
 return '<div class="row"><span class="txt" style="font-size:15px">'
-+ (link ? '<a href="'+esc(link)+'" target="_blank">'+title+'</a>' : title)
++ (link ? '<a href="'+safeUrl(link)+'" target="_blank">'+title+'</a>' : title)
 + (i.line ? '<span class="sub">'+esc(i.line)+'</span>' : '')
++ acts
 + '</span>'
 + copyBtn(link)
 + '</div>';
 }).join('');
+}
+
+/* Seen clears it, Tomorrow hides it a day, Mute files that sender away from now on */
+function attnAct(listKey, n, what){
+const P = (DAY && DAY.payload) || {};
+const list = P[listKey] || [];
+const item = list[n]; if(!item) return;
+const removeIt = function(){ P[listKey] = list.filter(function(x){ return x !== item; }); render(); };
+const putBack = function(){ P[listKey] = (P[listKey]||[]).slice(); P[listKey].splice(n, 0, item); render(); };
+const ref = {id:item.id, threadId:item.threadId};
+removeIt();
+if(what==='ack'){
+api('ack', ref).then(function(r){
+toast('Marked seen', {undo:function(){ putBack(); if(item.id) api('unack', {id:item.id}).catch(oops); }});
+}).catch(function(e){ putBack(); oops(e.message); });
+} else if(what==='snooze'){
+api('snooze', Object.assign({days:1}, ref)).then(function(){
+toast('Back tomorrow', {undo:function(){ putBack(); api('snooze', Object.assign({until:localIso()}, ref)).catch(oops); }});
+}).catch(function(e){ putBack(); oops(e.message); });
+} else if(what==='mute'){
+const who = item.sender;
+Promise.all([api('muteSender', {sender:who}), api('ack', ref).catch(function(){})]).then(function(){
+toast('Muted ' + who + ' \u2014 filed under Db/Muted from now on', {undo:function(){ putBack(); api('unmuteSender', {sender:who}).catch(oops); }});
+}).catch(function(e){ putBack(); oops(e.message); });
+}
 }
 
 const WX_CODES = {0:'Clear',1:'Mostly clear',2:'Partly cloudy',3:'Overcast',45:'Fog',48:'Freezing fog',51:'Light drizzle',53:'Drizzle',55:'Heavy drizzle',56:'Freezing drizzle',57:'Freezing drizzle',61:'Light rain',63:'Rain',65:'Heavy rain',66:'Freezing rain',67:'Freezing rain',71:'Light snow',73:'Snow',75:'Heavy snow',77:'Snow grains',80:'Showers',81:'Showers',82:'Heavy showers',85:'Snow showers',86:'Snow showers',95:'Thunderstorm',96:'Thunderstorm',99:'Thunderstorm'};
@@ -729,7 +912,7 @@ return '<svg class="wxicon" viewBox="0 0 64 64">'+sun(32,32,14,26)+'</svg>';
 
 async function loadWeather(){
 try{
-const loc = (DAY && DAY.payload && DAY.payload.weatherLoc) || '43.6532,-79.3832';
+const loc = (D && D.prefs && D.prefs.weatherLoc) || (DAY && DAY.payload && DAY.payload.weatherLoc) || '43.6532,-79.3832';
 const parts = loc.split(',');
 const url = 'https://api.open-meteo.com/v1/forecast'
 + '?latitude=' + encodeURIComponent(parts[0].trim())
@@ -932,7 +1115,7 @@ const total = D.habits.length;
 const head = '<div class="hi"><div>'
 + '<h2>'+greeting()+'.</h2>'
 + '<div class="sub">'+esc(now.toLocaleDateString(undefined,{weekday:'long', day:'numeric', month:'long'}))+'</div></div></div>';
-const evs = (P.events||[]).filter(function(e){ return !e.allDay; });
+const evs = DAY.stale ? [] : (P.events||[]).filter(function(e){ return !e.allDay; });
 let up = null, running = null;
 evs.forEach(function(e){
 const s = toMins(e.start), en = toMins(e.end);
@@ -951,7 +1134,7 @@ const nextCard = show
 + '<div class="away">'+(running?'now':esc(awayLabel(toMins(show.start)-mins)))+'</div>'
 + '</div>'
 : '';
-const sched = timelineHtml(P.events, mins);
+const sched = DAY.stale ? '<div class="empty" style="font-size:13px">Today\'s schedule arrives with the morning brief.</div>' : timelineHtml(P.events, mins);
 const tasks = D.open.length
 ? D.open.slice(0,5).map(function(t){
 return '<div class="mini" style="align-items:center">'
@@ -965,11 +1148,10 @@ const duo = '<div class="duo">'
 + '</div>';
 let focus = '';
 const hire = (P.hiring||[])[0];
-const must = (P.mustKnow||[])[0];
 const cert = (P.certs||[]).filter(function(c){ return c.lapsed || c.days<=14; })[0];
 if(hire){
 focus = '<div class="focus hot">'
-+ '<a href="'+esc(hire.link)+'" target="_blank" style="text-decoration:none;color:inherit;flex:1;min-width:0;display:block">'
++ '<a href="'+safeUrl(hire.link)+'" target="_blank" style="text-decoration:none;color:inherit;flex:1;min-width:0;display:block">'
 + '<div class="lab">Hiring &mdash; read today</div>'
 + '<div class="ttl">'+esc(hire.subject)+'</div></a>'
 + copyBtn(hire.link)
@@ -980,13 +1162,6 @@ focus = '<div class="focus hot"><div><div class="lab">'
 + '<div class="ttl">'+esc(cert.name)+' &middot; '
 + (cert.lapsed?('lapsed '+Math.abs(cert.days)+' days ago'):(cert.days+' days left'))
 + '</div></div></div>';
-} else if(must){
-focus = '<div class="focus">'
-+ '<a href="'+esc(must.link||'#')+'" target="_blank" style="text-decoration:none;color:inherit;flex:1;min-width:0;display:block">'
-+ '<div class="lab">Must know</div>'
-+ '<div class="ttl">'+esc(must.title)+'</div></a>'
-+ copyBtn(must.link)
-+ '</div>';
 }
 if(!WX) loadWeather();
 const wxCard = (WX && !WX.error)
@@ -1000,14 +1175,14 @@ const wxCard = (WX && !WX.error)
 const briefCard = '<div><div class="label">Latest brief</div><div style="height:10px"></div>'
 + (P.headline ? '<div style="font-size:13.5px;line-height:1.5;color:var(--dim)">'+esc(P.headline)+'</div>'
 : '<div class="empty" style="font-size:13px">Nothing yet.</div>')
-+ (P.briefUrl ? '<a class="more" href="'+esc(P.briefUrl)+'" target="_blank">Read in full &rsaquo;</a>' : '')
++ (P.briefUrl ? '<a class="more" href="'+safeUrl(P.briefUrl)+'" target="_blank">Read in full &rsaquo;</a>' : '')
 + '</div>';
 const pair = '<div class="duo">'+wxCard+briefCard+'</div>';
 const review = D.review.length
 ? '<div class="card">' + labelIco('Needs review', 'inbox', 'Pulled from your mail — not confirmed')
 + '<div style="height:14px"></div>'
 + D.review.map(function(t){ return '<div class="review"><div class="txt">'+esc(t.name)
-+ '<span class="sub">'+esc(t.source)+(t.link?' &middot; <a href="'+esc(t.link)+'">original</a>':'')+'</span></div>'
++ '<span class="sub">'+esc(t.source)+(t.link?' &middot; <a href="'+safeUrl(t.link)+'">original</a>':'')+'</span></div>'
 + '<div class="acts">'
 + `<button class="btn solid small" onclick="keepTask('${t.id}')">Keep</button>`
 + `<button class="btn small" onclick="dismissReviewTask('${t.id}')">Bin</button>`
@@ -1038,13 +1213,13 @@ return '<div class="row"><span class="txt" style="font-size:15px">'+esc(v.title)
 + '<span class="sub">'+esc(v.when)+(v.where?' &middot; '+esc(v.where):'')+'</span></span></div>';
 }).join(''), '', 'mail')
 : '';
-const staleNote = DAY.stale ? '<div class="stale">Assessment from '+esc(DAY.day)+' &mdash; the next lands at 7am</div>' : '';
+const staleNote = DAY.stale ? '<div class="stale">Assessment from '+esc(DAY.day)+' &mdash; the next lands at '+esc(clock((D.prefs||{}).morning||'07:00'))+'</div>' : '';
 
 const sections = {
 certs: certs,
-mustKnow: sect('Must know', null, itemRows((P.mustKnow||[]).slice(hire?0:1)), (P.mustKnow||[]).length>(hire?0:1) ? 'tier-warm' : '', 'alert'),
+mustKnow: sect('Must know', null, itemRows(P.mustKnow, 'link', 'mustKnow'), (P.mustKnow||[]).length ? 'tier-warm' : '', 'alert'),
 invites: invites,
-remember: sect('Worth remembering', null, itemRows(P.remember), '', 'bell'),
+remember: sect('Worth remembering', null, itemRows(P.remember, 'link', 'remember'), '', 'bell'),
 coverage: coverage,
 projects: sect('Projects', null, (P.projects||[]).map(function(x){
 const pcls = x.priority==='High' ? 'hot' : (x.priority==='Medium' ? 'warm' : '');
@@ -1059,7 +1234,7 @@ const callTextHtml = ph
 ? '<a class="pill pribtn quiet" href="tel:'+esc(ph)+'">Call</a><a class="pill pribtn quiet" href="sms:'+esc(ph)+'">Text</a>'
 : '';
 return '<div class="row"><span class="txt" style="font-size:15px">'
-+ '<a href="'+esc(w.link)+'" target="_blank">'+esc(w.who)+'</a>'
++ '<a href="'+safeUrl(w.link)+'" target="_blank">'+esc(w.who)+'</a>'
 + '<span class="pill">'+w.days+'d</span>'
 + '<span class="sub">'+esc(w.subject)+'</span></span>'
 + callTextHtml
@@ -1267,7 +1442,7 @@ $('#pn').value = '';
 if(kEl) kEl.value = '';
 if(priEl) priEl.value = '';
 await reloadProjects();
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 busy = false;
 if(btn){ btn.disabled = false; btn.textContent = 'Add project'; }
 }
@@ -1277,25 +1452,25 @@ const next = PRIORITY_CYCLE[current] !== undefined ? PRIORITY_CYCLE[current] : '
 const p = (PROJECTS||[]).find(function(x){ return x.id===id; });
 if(p) p.priority = next;
 render();
-api('setProjectPriority', {id:id, priority:next}).catch(function(e){ alert(e.message); reloadProjects(); });
+api('setProjectPriority', {id:id, priority:next}).catch(function(e){ oops(e.message); reloadProjects(); });
 }
 
 function setProjectStage(id, stage){
 const p = (PROJECTS||[]).find(function(x){ return x.id===id; });
 if(p) p.stage = stage;
-api('setProjectStage', {id:id, stage:stage}).catch(function(e){ alert(e.message); reloadProjects(); });
+api('setProjectStage', {id:id, stage:stage}).catch(function(e){ oops(e.message); reloadProjects(); });
 }
 
 function setProjectDone(id){
 PROJECTS = (PROJECTS||[]).filter(function(x){ return x.id!==id; });
 render();
-api('setProjectStatus', {id:id, status:'Done'}).catch(function(e){ alert(e.message); reloadProjects(); });
+api('setProjectStatus', {id:id, status:'Done'}).catch(function(e){ oops(e.message); reloadProjects(); });
 }
 
 function dropProject(id){
 PROJECTS = (PROJECTS||[]).filter(function(x){ return x.id!==id; });
 render();
-api('setProjectStatus', {id:id, status:'Dropped'}).catch(function(e){ alert(e.message); reloadProjects(); });
+api('setProjectStatus', {id:id, status:'Dropped'}).catch(function(e){ oops(e.message); reloadProjects(); });
 }
 
 function onProjSelChange(){
@@ -1335,7 +1510,7 @@ return '<div class="card">' + labelIco('Daily log', 'check')
 + '<button class="btn" onclick="addHabit()">Add</button></div></div>'
 + viewHistory()
 + '<div class="card">' + labelIco('Note for today', 'pencil') + '<div style="height:12px"></div>'
-+ '<textarea id="note" class="logvoice" placeholder="What happened, what you decided, what you want to remember.">'+esc(D.note)+'</textarea>'
++ '<textarea id="note" class="logvoice" oninput="noteTyped()" placeholder="What happened, what you decided, what you want to remember.">'+esc(NOTE_DRAFT!==null ? NOTE_DRAFT : D.note)+'</textarea>'
 + '<div class="pair"><button class="btn solid" onclick="saveNote()">Save</button>'
 + '<span class="meta" id="noteMsg" style="margin:0"></span></div></div>'
 + '<div class="card">' + labelIco('Recent briefs', 'doc', 'Most recent \u2014 search reaches further back')
@@ -1351,13 +1526,33 @@ const n = $('#nh').value.trim(); if(!n) return;
 act('addHabit', {name:n});
 }
 
-async function saveNote(){
-try{
-await api('setNote', {date:D.date, note:$('#note').value});
-$('#noteMsg').textContent='Saved';
-setTimeout(function(){ const m=$('#noteMsg'); if(m) m.textContent=''; }, 2000);
-}catch(e){ alert(e.message); }
+/* an unsaved note survives a reload, but only for the day it was written */
+let NOTE_DRAFT = null;
+function restoreNoteDraft(){
+try{ const d = JSON.parse(localStorage.getItem('draft:note')||'null'); if(d && d.date===D.date && d.text!==D.note) NOTE_DRAFT = d.text; }catch(e){}
 }
+let NOTE_TIMER = null;
+function noteTyped(){
+const el = $('#note'); if(!el) return;
+NOTE_DRAFT = el.value;
+try{ localStorage.setItem('draft:note', JSON.stringify({date:D.date, text:NOTE_DRAFT})); }catch(e){}
+const m = $('#noteMsg'); if(m) m.textContent = 'Not saved yet';
+clearTimeout(NOTE_TIMER);
+NOTE_TIMER = setTimeout(function(){ saveNote(true); }, 1500);
+}
+async function saveNote(auto){
+clearTimeout(NOTE_TIMER);
+const el = $('#note');
+const text = el ? el.value : NOTE_DRAFT;
+if(text===null || text===undefined) return;
+try{
+await api('setNote', {date:D.date, note:text});
+D.note = text; NOTE_DRAFT = null;
+try{ localStorage.removeItem('draft:note'); }catch(e){}
+const m = $('#noteMsg'); if(m){ m.textContent = auto ? 'Saved automatically' : 'Saved'; setTimeout(function(){ const mm=$('#noteMsg'); if(mm && /Saved/.test(mm.textContent)) mm.textContent=''; }, 2000); }
+}catch(e){ const m = $('#noteMsg'); if(m) m.textContent = 'Not saved \u2014 kept on this phone'; if(!auto) oops(e.message); }
+}
+window.addEventListener('pagehide', function(){ if(NOTE_DRAFT!==null && D) fetch('/api/notion', {method:'POST', keepalive:true, credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'setNote', date:D.date, note:NOTE_DRAFT})}).catch(function(){}); });
 
 async function loadInfo(){
 try{ INFO = await api('info', {unlock: SENSITIVE_CODE}); }
@@ -1407,7 +1602,7 @@ const body = thumb
 + tagsHtml
 + '</div>';
 return r.url
-? '<a class="res" href="'+esc(r.url)+'" target="_blank">'+body+'</a>'
+? '<a class="res" href="'+safeUrl(r.url)+'" target="_blank">'+body+'</a>'
 : '<div class="res" style="cursor:default">'+body+'</div>';
 }).join('');
 }
@@ -1531,12 +1726,12 @@ if(!v) return;
 try{
 const r = await api('info', {unlock:v});
 const stillLocked = (r.records||[]).some(function(x){ return x.sensitive && x.locked; });
-if(stillLocked){ alert('That password is wrong.'); return; }
+if(stillLocked){ oops('That password is wrong.'); return; }
 SENSITIVE_CODE = v;
 INFO = r;
 armSensitiveRelock();
 if(TAB==='info') $('#main').innerHTML = viewInfo();
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 }
 
 function relockSensitive(){
@@ -1589,7 +1784,7 @@ showDraftBox(btn, templateFollowUp(who, subj), who, subj, days);
 
 function showDraftBox(btn, text, who, subj, days){
 const row = btn.closest('.row');
-if(!row || !row.parentNode){ alert(text); return; }
+if(!row || !row.parentNode){ toast(text); return; }
 const next = row.nextElementSibling;
 if(next && next.classList.contains('draftbox')) next.remove();
 const box = document.createElement('div');
@@ -1630,7 +1825,7 @@ btn.remove();
 }catch(e2){
 btn.disabled = false;
 btn.textContent = orig;
-alert(e2.message);
+oops(e2.message);
 }
 }
 
@@ -1694,7 +1889,7 @@ if(out) out.innerHTML = briefTimelineHtml(BRIEF_SEARCH);
 function briefTimelineHtml(list){
 return list.length
 ? '<div class="timeline">' + list.map(function(b){ return '<div class="row"><span class="txt" style="font-size:15px">'
-+ '<a href="'+esc(b.url)+'" target="_blank">'+esc(b.name)+'</a>'
++ '<a href="'+safeUrl(b.url)+'" target="_blank">'+esc(b.name)+'</a>'
 + '<span class="sub">'+esc(b.headline)+(b.day?' &middot; '+esc(b.day):'')+'</span></span></div>'; }).join('') + '</div>'
 : '<div class="empty">Nothing found.</div>';
 }
@@ -1837,13 +2032,13 @@ const fi = $('#rf'); if(fi) fi.value='';
 const fl = $('#rfLabel'); if(fl) fl.textContent = 'Attach a photo, video, or PDF (photos over 3MB compress automatically)';
 REF_FILE = null;
 if(r.fileError){
-alert('Saved, but the file didn\'t attach: '+r.fileError);
+oops('Saved, but the file didn\'t attach: '+r.fileError);
 }else{
 const m = $('#refMsg');
 if(m){ m.textContent = 'Saved'; setTimeout(function(){ const mm=$('#refMsg'); if(mm) mm.textContent=''; }, 2000); }
 if(CONTACTS && phoneRaw) CONTACTS.push({name:n, phone:phoneRaw});
 }
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 busy = false;
 if(btn){ btn.disabled = false; btn.textContent = 'Add'; }
 }
@@ -1853,10 +2048,10 @@ const n = $('#cn').value.trim(); if(!n) return;
 try{
 await api('addCert', {name:n, certified:$('#cd').value||'', months:$('#cm').value||24});
 INFO = null; loadInfo();
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 }
 async function dropCert(id){
-try{ await api('dropCert',{id:id}); INFO=null; loadInfo(); }catch(e){ alert(e.message); }
+try{ await api('dropCert',{id:id}); INFO=null; loadInfo(); }catch(e){ oops(e.message); }
 }
 async function addInfo(){
 if(busy) return;
@@ -1876,14 +2071,14 @@ INFO_FILE = null;
 // it. The new record appearing in its category is the confirmation; the
 // file-attach failure gets its own alert since the re-render alone
 // wouldn't otherwise say anything went wrong with just that part.
-if(r.fileError) alert('Saved, but the file didn\'t attach: '+r.fileError);
+if(r.fileError) oops('Saved, but the file didn\'t attach: '+r.fileError);
 INFO = null; loadInfo();
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 busy = false;
 if(btn){ btn.disabled = false; btn.textContent = 'Save'; }
 }
 async function dropInfo(id){
-try{ await api('dropInfo',{id:id}); INFO=null; loadInfo(); }catch(e){ alert(e.message); }
+try{ await api('dropInfo',{id:id}); INFO=null; loadInfo(); }catch(e){ oops(e.message); }
 }
 
 const PRETTY = {
@@ -1904,7 +2099,18 @@ sort_time:'Inbox sorts at',
 weekly_review_time:'Weekly review runs at',
 quiet_hours_start:'Quiet hours start',
 quiet_hours_end:'Quiet hours end',
-brief_labels:'Gmail labels the brief also reads'
+brief_labels:'Gmail labels the brief also reads',
+ai_mode:'Who writes the brief',
+ai_model:'AI model (only used when AI is on)',
+sort_mode:'Inbox sorting',
+sort_every_hours:'Sort the inbox every (hours)',
+my_addresses:'My email addresses',
+work_domains:'Work email domains',
+vip_senders:'Always show mail from',
+muted_senders:'Never show mail from',
+site_aliases:'Site nicknames',
+rule_tasks:'Suggest "Reply to…" tasks',
+app_url:'App address (for the email link)'
 };
 
 async function loadConf(){
@@ -1914,6 +2120,20 @@ if(TAB==='set'){ $('#main').innerHTML = viewSettings(); refreshPush(); }
 }
 
 const SETTING_OPTIONS = {
+ai_mode: [
+  {value:'off', label:'Rules \u2014 free'},
+  {value:'auto', label:'AI \u2014 uses Anthropic credit'}
+],
+sort_mode: [
+  {value:'on', label:'On \u2014 files and archives'},
+  {value:'preview', label:'Preview \u2014 logs only, moves nothing'},
+  {value:'off', label:'Off'}
+],
+rule_tasks: [
+  {value:'on', label:'On'},
+  {value:'off', label:'Off'}
+],
+sort_every_hours: null,
 task_sort: [
   {value:'oldest', label:'Oldest first'},
   {value:'newest', label:'Newest first'},
@@ -1925,7 +2145,10 @@ task_sort: [
 function settingRow(s){
 const label = PRETTY[s.name] || s.name;
 let field;
-if(SETTING_OPTIONS[s.name]){
+if(s.name==='sort_every_hours'){
+field = '<select id="s_'+s.id+'">' + [1,2,4,6,8,12].map(function(h){
+return '<option value="'+h+'"'+(Number(s.number)===h?' selected':'')+'>'+h+(h===1?' hour':' hours')+'</option>'; }).join('') + '</select>';
+} else if(SETTING_OPTIONS[s.name]){
 field = '<select id="s_'+s.id+'">' + SETTING_OPTIONS[s.name].map(function(o){
 return '<option value="'+esc(o.value)+'"'+(o.value===s.value?' selected':'')+'>'+esc(o.label)+'</option>';
 }).join('') + '</select>';
@@ -1943,13 +2166,20 @@ return '<div class="setrow"><div class="setrow-label">'+esc(label)
 const SETTING_GROUPS = [
 { label:'Payday', icon:'<circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c0-1.4-1.3-2.5-3-2.5s-3 1-3 2.3c0 3 6 1.3 6 4.2 0 1.3-1.3 2.5-3 2.5s-3-1-3-2.5"/>',
   keys:['payday_anchor','payday_interval_days'] },
+{ label:'Email sorting', icon:ICONS.inbox,
+  keys:['sort_mode','sort_every_hours','brief_labels'],
+  meta:'Sorting files bulk mail into Db/ labels and archives what you never need. Nothing is deleted \u2014 every move can be undone from Apps Script with undoSortLabel.' },
+{ label:'People', icon:ICONS.mail,
+  keys:['my_addresses','work_domains','vip_senders','muted_senders','site_aliases'],
+  meta:'Comma separated. VIP mail always surfaces and is never filed; muted mail never surfaces. Mute from any Must-know item too.' },
+{ label:'The brief', icon:ICONS.doc,
+  keys:['ai_mode','rule_tasks','ai_model','app_url'],
+  meta:'Rules are free and run every time. AI is optional \u2014 if credit runs out it pauses itself for 3 days and the rules take over.' },
 { label:'Schedule', icon:ICONS.clock,
-  keys:['brief_morning_time','brief_evening_time','sort_time','weekly_review_time'],
+  keys:['brief_morning_time','brief_evening_time','weekly_review_time'],
   meta:'Saving a time here reschedules the engine automatically, if it\'s been connected to Apps Script \u2014 otherwise re-run setUpTriggers by hand. Each Save button will say which happened.' },
 { label:'Tasks', icon:ICONS.list,
   keys:['task_sort','task_archive_days'] },
-{ label:'Email', icon:ICONS.mail,
-  keys:['brief_labels'] },
 { label:'Timing', icon:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
   keys:['cert_warn_days','waiting_after_days','project_quiet_days','attention_stale_days'] },
 { label:'Lookup info', icon:'<circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 11h1v5h1"/>',
@@ -1992,13 +2222,33 @@ return '<div class="secrow'+(hidden?' off':'')+'">'
 + '</div>';
 }
 
+/* is the engine running? read from rows the engine writes after each run */
+function statusCard(){
+const st = {};
+(CONF.status||[]).forEach(function(r){ st[r.name] = r; });
+const row = function(label, v, bad){ return '<b>'+esc(label)+'</b><span'+(bad?' class="bad"':'')+'>'+esc(v||'not recorded yet')+'</span>'; };
+const run = (st.engine_last_run||{}).value || '';
+const m = run.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})/);
+const ageH = m ? (Date.now() - new Date(m[1]+'T'+m[2]+':'+m[3]+':00').getTime())/3600000 : null;
+const err = (st.engine_last_error||{}).value || '';
+return '<div class="card">' + labelIco('Engine status', 'check', 'Written by Apps Script after each run')
++ '<div class="statusgrid">'
++ row('Last brief', run, ageH!==null && ageH>14)
++ row('Last sort', (st.sort_last_run||{}).value)
++ ((st.sort_backlog||{}).value ? row('Old mail clean-up', st.sort_backlog.value) : '')
++ row('Last problem', err || 'none', !!err && err.slice(0,16) >= run.slice(0,16))
++ '</div>'
++ (ageH!==null && ageH>14 ? '<div class="meta" style="margin-top:10px;color:var(--alert)">No brief in over 14 hours \u2014 open Apps Script, check Executions, then run setUpTriggers.</div>' : '')
++ '</div>';
+}
+
 function viewSettings(){
 if(!CONF) return '<div class="spin">Loading&hellip;</div>';
 if(CONF.error) return '<div class="card"><div class="empty">'+esc(CONF.error)+'</div></div>';
 
 const byName = {};
 CONF.settings.forEach(function(s){ byName[s.name] = s; });
-const known = SETTING_GROUPS.reduce(function(a,g){ return a.concat(g.keys); }, []).concat(['quiet_hours_start','quiet_hours_end']);
+const known = SETTING_GROUPS.reduce(function(a,g){ return a.concat(g.keys); }, []).concat(['quiet_hours_start','quiet_hours_end','sort_time']);
 const leftover = CONF.settings.filter(function(s){ return known.indexOf(s.name) === -1; });
 
 const groupHtml = SETTING_GROUPS.map(function(g){
@@ -2016,7 +2266,7 @@ const leftoverHtml = leftover.length
 ? '<div class="card"><div class="label">Other</div>' + leftover.map(settingRow).join('') + '</div>'
 : '';
 
-return appearanceCard() + todaySectionsCard() + groupHtml + leftoverHtml
+return statusCard() + appearanceCard() + todaySectionsCard() + groupHtml + leftoverHtml
 + '<div class="card"><div class="label label-ico">'
 + '<svg viewBox="0 0 24 24"><path d="M12 3a5 5 0 0 0-5 5v3.5c0 1-.4 2-1.2 2.7L4.5 15.5A1 1 0 0 0 5.2 17h13.6a1 1 0 0 0 .7-1.7l-1.3-1.3c-.8-.7-1.2-1.7-1.2-2.7V8a5 5 0 0 0-5-5Z"/><path d="M9.5 20a2.5 2.5 0 0 0 5 0"/></svg>'
 + '<span>Notifications</span></div>'
@@ -2041,7 +2291,7 @@ m.textContent = 'Saved';
 setTimeout(function(){ m.textContent=''; }, r.isSchedule ? 3500 : 2000);
 }
 CONF = null;
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 }
 
 async function loadHist(){
@@ -2135,7 +2385,7 @@ const reg = await navigator.serviceWorker.ready;
 const sub = await reg.pushManager.getSubscription();
 if(sub && Notification.permission === 'granted'){
 el.innerHTML = '<span style="color:var(--accent);font-weight:600">On</span>'
-+ '<span style="color:var(--dim)"> &mdash; briefs arrive at 7am and 7pm</span><br>'
++ '<span style="color:var(--dim)"> &mdash; briefs arrive at '+esc(clock((D.prefs||{}).morning||'07:00'))+' and '+esc(clock((D.prefs||{}).evening||'19:00'))+'</span><br>'
 + '<button class="btn small" style="margin-top:12px" onclick="testPush()">Send a test</button>';
 } else {
 el.innerHTML = '<button class="btn solid" onclick="enablePush()">Turn on notifications</button>';
@@ -2147,40 +2397,41 @@ async function enablePush(){
 try{
 const perm = await Notification.requestPermission();
 if(perm !== 'granted'){
-alert('Notifications were declined. Settings, then Notifications, then The Brief to change it.');
+oops('Notifications were declined. Settings, then Notifications, then The Brief to change it.');
 return;
 }
 const reg = await navigator.serviceWorker.ready;
-const kr = await fetch('/api/push?action=key', {headers:{'x-passcode':PASS}});
+const kr = await fetch('/api/push?action=key', {credentials:'same-origin'});
 const kj = await kr.json();
 if(!kr.ok) throw new Error(kj.error || 'could not get key');
 const sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: b64u(kj.publicKey)});
 const sr = await fetch('/api/push?action=subscribe', {
 method:'POST',
-headers:{'Content-Type':'application/json','x-passcode':PASS},
+headers:{'Content-Type':'application/json'}, credentials:'same-origin',
 body: JSON.stringify({subscription: sub.toJSON()})
 });
 const sj = await sr.json();
 if(!sr.ok) throw new Error(sj.error || 'could not register');
 refreshPush();
-}catch(e){ alert(e.message); }
+}catch(e){ oops(e.message); }
 }
 
 async function testPush(){
 try{
 const r = await fetch('/api/push?action=send', {
 method:'POST',
-headers:{'Content-Type':'application/json','x-passcode':PASS},
-body: JSON.stringify({title:'The Brief', body:'Notifications are working.', url:'/'})
+headers:{'Content-Type':'application/json'}, credentials:'same-origin',
+body: JSON.stringify({title:'The Brief', body:'Notifications are working.', url:'/', kind:'test'})
 });
 const j = await r.json();
 if(!r.ok) throw new Error(j.error);
-if(!j.sent) alert('Registered, but nothing was sent. Try turning notifications off and on again.');
-}catch(e){ alert(e.message); }
+if(!j.sent) oops(j.skipped ? ('Not sent: ' + j.skipped) : 'Registered, but nothing was sent. Try turning notifications off and on again.'); else toast('Sent \u2014 it should arrive in a few seconds');
+}catch(e){ oops(e.message); }
 }
 
 if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(function(){});
-boot();
+boot().then(checkVersion);
+try{ if(location.search) history.replaceState(null, '', '/'); }catch(e){}
 </script>
 </body>
 </html>

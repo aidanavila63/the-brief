@@ -201,7 +201,7 @@ function runBrief(mode) {
   const classified = t.keep.map(m => {
     const c = tierOf(m);
     return {
-      id: m.id, subject: m.subject, from: m.from, fromName: m.fromName, link: m.link,
+      id: m.id, subject: m.subject, from: m.from, fromName: m.fromName, fromAddr: m.fromAddr, link: m.link,
       snippet: m.snippet, gist: m.gist, date: m.date, tier: c.tier, why: c.why,
       hiring: !!c.hiring, coverage: !!c.coverage, settled: !!c.settled, site: c.site || '',
       count: m.count || 1, work: !!m.work, vip: !!m.vip, direct: !!m.direct
@@ -2115,9 +2115,10 @@ function buildPlainBrief(data) {
   return {
     headline: head.charAt(0).toUpperCase() + head.slice(1),
     acts: buildActs(events),
-    mustKnow: must.map(o => ({ id: o.id, threadId: o.threadId, title: o.name, line: lineFor(o), link: o.thread })),
+    mustKnow: must.map(o => ({ id: o.id, threadId: o.threadId, title: o.name, line: lineFor(o), link: o.thread,
+      sender: (byId[o.threadId] || {}).fromAddr || o.from || '' })),
     remember: rem.map(o => ({
-      id: o.id, threadId: o.threadId, title: o.name,
+      id: o.id, threadId: o.threadId, title: o.name, sender: (byId[o.threadId] || {}).fromAddr || o.from || '',
       line: [lineFor(o), o.deadline ? 'by ' + o.deadline : ''].filter(Boolean).join('  ·  '),
       link: o.thread
     })),
