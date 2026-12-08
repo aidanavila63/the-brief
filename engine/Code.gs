@@ -12,12 +12,18 @@
  *                                 Notion, open each of the four databases →
  *                                 ••• → Connections → add your integration.)
  *      ANTHROPIC_KEY   sk-ant-xxx (platform.claude.com → API keys.
- *                                 OPTIONAL. Without it you still get a brief,
- *                                 just sorted rather than written, and no task
- *                                 extraction. Costs a few cents a day once set.)
+ *                                 OPTIONAL, and off by default since Dec 2026:
+ *                                 the brief is built by rules and costs nothing.
+ *                                 Set Settings → ai_mode to "auto" to use it.)
  * 4. Run  setUpTriggers  once. Approve the permission prompts.
  * 5. Run  testNow  to fire one brief immediately and check your inbox.
+ * 6. Optional: run  previewSort  to see what email sorting would do, and
+ *    sortBacklog  once to file the old inbox (it continues by itself).
  * ────────────────────────────────────────────────────────────────────
+ *
+ * The source of truth for this file is the GitHub repo
+ * (aidanavila63/the-brief, engine/Code.gs). Paste from there, never from an
+ * old chat, and copy any change made here back to the repo the same day.
  */
 
 const CFG = {
@@ -92,30 +98,37 @@ function showEngineConnection() {
 function setUpTriggers() {
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
 
-  const sort = parseHM(setText('sort_time', '06:00'), 6, 15);
+  const everyH = [1, 2, 4, 6, 8, 12].indexOf(setNum('sort_every_hours', 1)) !== -1 ? setNum('sort_every_hours', 1) : 1;
   const morn = parseHM(setText('brief_morning_time', '07:00'), 7, 0);
   const eve  = parseHM(setText('brief_evening_time', '19:00'), 19, 0);
   const week = parseHM(setText('weekly_review_time', '20:00'), 20, 0);
 
-  ScriptApp.newTrigger('sortInbox').timeBased().atHour(sort.hour).nearMinute(sort.minute).everyDays(1).create();
+  ScriptApp.newTrigger('sortInbox').timeBased().everyHours(everyH).create();
   ScriptApp.newTrigger('morningBrief').timeBased().atHour(morn.hour).nearMinute(morn.minute).everyDays(1).create();
   ScriptApp.newTrigger('eveningBrief').timeBased().atHour(eve.hour).nearMinute(eve.minute).everyDays(1).create();
   ScriptApp.newTrigger('weeklyReview').timeBased()
     .onWeekDay(ScriptApp.WeekDay.SUNDAY).atHour(week.hour).nearMinute(week.minute).create();
+  // a backlog run in progress keeps going after a reschedule
+  try {
+    const st = JSON.parse(PROP.getProperty('BACKLOG_STATE') || '{}');
+    if (st.done !== undefined && !/done/.test(setText('sort_backlog', ''))) {
+      ScriptApp.newTrigger('sortBacklog').timeBased().after(30 * 60 * 1000).create();
+    }
+  } catch (e) {}
 
   webSecret();  // creates one if it doesn't exist yet
 
   const hm = t => String(t.hour).padStart(2, '0') + ':' + String(t.minute).padStart(2, '0');
   Logger.log('Triggers set from Settings (%s) — re-run this function any time those change, saving alone does not reschedule anything:', CFG.tz);
-  Logger.log('  %s   sortInbox', hm(sort));
+  Logger.log('  every %s h   sortInbox (mode: %s) — also checks for hiring mail and refreshes today\'s schedule', everyH, sortMode());
   Logger.log('  %s   morningBrief', hm(morn));
   Logger.log('  %s   eveningBrief', hm(eve));
   Logger.log('  %s Sunday   weeklyReview', hm(week));
   Logger.log('Web app URL: %s', appUrl() || 'NOT DEPLOYED YET — see step 3 of the instructions');
 }
 
-function morningBrief() { runBrief('morning'); }
-function eveningBrief() { runBrief('evening'); }
+function morningBrief() { runSafely('morningBrief', () => runBrief('morning')); }
+function eveningBrief() { runSafely('eveningBrief', () => runBrief('evening')); }
 function testNow()      { runBrief('morning'); }
 
 /**
@@ -188,13 +201,19 @@ function runBrief(mode) {
   const classified = t.keep.map(m => {
     const c = tierOf(m);
     return {
-      id: m.id, subject: m.subject, from: m.from, link: m.link, snippet: m.snippet,
-      date: m.date, tier: c.tier, why: c.why, hiring: !!c.hiring,
-      coverage: !!c.coverage, settled: !!c.settled, site: c.site || '',
-      count: m.count || 1
+      id: m.id, subject: m.subject, from: m.from, fromName: m.fromName, link: m.link,
+      snippet: m.snippet, gist: m.gist, date: m.date, tier: c.tier, why: c.why,
+      hiring: !!c.hiring, coverage: !!c.coverage, settled: !!c.settled, site: c.site || '',
+      count: m.count || 1, work: !!m.work, vip: !!m.vip, direct: !!m.direct
     };
   });
   data.classified = classified;
+  data.noiseBySource = {};
+  (t.dropped || []).forEach(m => {
+    const k = m.fromName || m.fromAddr || 'unknown';
+    data.noiseBySource[k] = (data.noiseBySource[k] || 0) + 1;
+  });
+  data.sorted = safe(lastSortSummary, null);
 
   // today's coverage picture, primary site first (Settings: primary_site)
   const primarySite = setText('primary_site', 'Etobicoke Olympium');
@@ -212,7 +231,7 @@ function runBrief(mode) {
   data.primarySite = primarySite;
 
   // the register: file new must-knows, clear anything you've answered
-  data.attention = safe(() => syncAttention(classified), []);
+  data.attention = safe(() => syncAttention(classified, (t.dropped || []).map(m => m.id)), []);
 
   // invitations already sitting on the calendar awaiting a reply
   data.invites = safe(() => pendingInvites(21), []);
@@ -234,19 +253,34 @@ function runBrief(mode) {
   // With an API key, Claude writes it. Without one — or if there's genuinely
   // nothing to think about, or the reply comes back broken — fall back to the
   // plain brief rather than sending nothing.
+  // Dec 2026: the brief is free by default. Settings → ai_mode = "auto"
+  // turns the AI writer back on (it needs ANTHROPIC_KEY and credit); after a
+  // billing error it pauses itself for 3 days instead of failing every run.
+  const aiMode = String(setText('ai_mode', 'off')).toLowerCase();
   const hasKey = !!String(ANTHROPIC_KEY() || '').trim();
+  const pausedUntil = PROP.getProperty('AI_PAUSED_UNTIL') || '';
   const worthAsking = t.keep.length > 0 || (data.events || []).length > 0;
 
   let result, wrote = false, reason = '';
-  if (!hasKey) {
-    reason = 'no API key set';
+  if (aiMode !== 'auto') {
+    reason = '';
+  } else if (!hasKey) {
+    reason = 'AI is on in Settings but no API key is set';
+  } else if (pausedUntil && pausedUntil > data.todayIso) {
+    reason = 'AI paused until ' + pausedUntil + ' after a billing error';
   } else if (!worthAsking) {
     reason = 'nothing on the calendar and nothing in the inbox worth reading — no credits spent';
   } else {
     try { result = askClaude(data); wrote = true; }
     catch (e) {
       Logger.log('askClaude failed, falling back to plain: ' + e);
-      reason = 'the writing step failed — ' + String(e.message || e).slice(0, 120);
+      const msg = String(e.message || e);
+      if (/credit balance|billing|insufficient|quota/i.test(msg)) {
+        PROP.setProperty('AI_PAUSED_UNTIL', fmt(addDays(new Date(), 3), 'yyyy-MM-dd'));
+        reason = 'AI out of credit — paused for 3 days, rules brief instead';
+      } else {
+        reason = 'AI step failed — rules brief instead';
+      }
     }
   }
   if (!wrote) result = buildPlainBrief(data);
@@ -287,12 +321,28 @@ function runBrief(mode) {
   // pulled from it — a reply came in, meaning there's something new to act on.
   const countOf = {};
   classified.forEach(c => { if (c.id) countOf[c.id] = c.count || 1; });
+
+  // Free mode: a person at work (or a VIP) writing to you and asking
+  // something becomes a "Reply to …" suggestion in Needs review. Same
+  // once-per-thread rule as the AI's tasks. Settings → rule_tasks = off stops it.
+  if (!wrote && String(setText('rule_tasks', 'on')).toLowerCase() !== 'off') {
+    result.extractedTasks = classified
+      .filter(c => c.tier === 'Must know' && (c.work || c.vip) && c.direct && !c.hiring && /asks/.test(c.why || ''))
+      .slice(0, 5)
+      .map(c => ({ name: 'Reply to ' + (c.fromName || 'email') + ': ' + c.subject, threadId: c.id,
+                   link: c.link, source: 'email', project: '' }));
+  }
+
   (result.extractedTasks || []).forEach(t => {
     try {
       const curCount = t.threadId ? (countOf[t.threadId] || 1) : 0;
       const already = t.threadId ? taskAlreadyOfferedFor(t.threadId) : null;
       if (already && curCount <= already.msgCount) {
         Logger.log('task skipped (already offered from this thread): %s', t.name);
+        return;
+      }
+      if (taskExistsNamed(t.name)) {
+        Logger.log('task skipped (same task already open): %s', t.name);
         return;
       }
       createTask(Object.assign({}, t, { count: curCount }));
@@ -315,34 +365,84 @@ function runBrief(mode) {
     ? `<p style="font:13px -apple-system;color:#6B6A63">This brief: ~$${data.aiSpend.today.toFixed(3)}
        &nbsp;·&nbsp; ~$${data.aiSpend.monthTotal.toFixed(2)} spent on briefs this month</p>`
     : '';
+  const appLink = String(setText('app_url', 'https://the-database-aidan-avila.vercel.app')).replace(/\/$/, '');
   const footerLinks = `<p style="font:13px -apple-system;color:#6B6A63">
-      ${pageUrl ? `<a href="${pageUrl}" style="color:#6B6A63">Open in The Brief</a> &nbsp;·&nbsp; ` : ''}
-      <a href="https://console.anthropic.com/settings/billing" style="color:#6B6A63">Add Anthropic credits</a></p>`;
+      <a href="${appLink}/?view=today" style="color:#6B6A63">Open The Brief</a>
+      ${pageUrl ? ` &nbsp;·&nbsp; <a href="${pageUrl}" style="color:#6B6A63">Notion copy</a>` : ''}
+      ${aiMode === 'auto' && reason && /credit/i.test(reason)
+        ? ' &nbsp;·&nbsp; <a href="https://console.anthropic.com/settings/billing" style="color:#6B6A63">Add Anthropic credits</a>' : ''}</p>`;
   MailApp.sendEmail({
     to: CFG.email,
-    subject: `${label} · ${data.subjectDate} — ${result.headline || 'Brief'}`,
+    subject: `${label} · ${fmt(target, 'EEE MMM d')} — ${result.headline || 'Brief'}`,
     htmlBody: html + spendLine + footerLinks,
     name: 'The Brief'
   });
 
-  // 4. ping the app so the push notification fires (wired up later)
-  const hook = PROP.getProperty('PUSH_WEBHOOK');
-  if (hook) {
-    try {
-      UrlFetchApp.fetch(hook, {
-        method: 'post',
-        contentType: 'application/json',
-        payload: JSON.stringify({
-          title: `${label} · ${result.headline}`,
-          url: pageUrl,
-          mode: mode
-        }),
-        muteHttpExceptions: true
-      });
-    } catch (e) { Logger.log('push failed: ' + e); }
-  }
+  // 4. push: the top of the brief, so the lock screen alone is useful
+  const top = []
+    .concat((data.hiring || []).map(h => 'Hiring: ' + h.subject))
+    .concat((result.mustKnow || []).map(i => i.title))
+    .concat((result.coverage || []).filter(c => !c.settled).map(c => 'Coverage: ' + (c.title || c.site)))
+    .concat((data.certs || []).filter(c => c.days <= 14).map(c => c.name + (c.lapsed ? ' lapsed' : ' — ' + c.days + 'd left')))
+    .slice(0, 3);
+  pushApp(`${label} · ${result.headline || 'Brief'}`,
+          top.length ? top.join('\n') : 'Nothing needs you.',
+          '/?view=today', 'brief', 'brief-' + data.isoDate);
 
+  setStatus('engine_last_run', fmt(new Date(), 'yyyy-MM-dd HH:mm') + ' · ' + mode +
+            ' · ' + (wrote ? 'AI' : 'rules') + (reason ? ' · ' + reason : ''));
   Logger.log('%s brief sent for %s', mode, data.isoDate);
+}
+
+/*
+ * Send a notification through the app. PUSH_WEBHOOK (Script Properties) is
+ * the app's /api/push?action=send address; if it carries ?k=<passcode>, the
+ * passcode is moved into a header so it isn't left in request logs.
+ * kind "brief" and "hiring" are allowed through quiet hours.
+ */
+function pushApp(title, body, url, kind, tag) {
+  const hook = PROP.getProperty('PUSH_WEBHOOK');
+  if (!hook) return false;
+  try {
+    const m = String(hook).match(/[?&]k=([^&]+)/);
+    const clean = String(hook).replace(/([?&])k=[^&]+&?/, '$1').replace(/[?&]$/, '');
+    const res = UrlFetchApp.fetch(clean, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: m ? { 'x-passcode': decodeURIComponent(m[1]) } : {},
+      payload: JSON.stringify({ title: title, body: body || '', url: url || '/', kind: kind || '', tag: tag || '' }),
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() >= 300) Logger.log('push %s: %s', res.getResponseCode(), res.getContentText().slice(0, 200));
+    return res.getResponseCode() < 300;
+  } catch (e) { Logger.log('push failed: ' + e); return false; }
+}
+
+/* write one Settings row (created if missing) — used for engine status */
+function setStatus(name, text, num) {
+  try {
+    const r = notion(`databases/${CFG.db.settings}/query`, 'post', {
+      filter: { property: 'Name', title: { equals: name } }, page_size: 1
+    });
+    const props = { Value: { rich_text: [{ text: { content: String(text || '').slice(0, 1900) } }] } };
+    if (num !== undefined) props['Number value'] = { number: num };
+    if (r.results.length) notion('pages/' + r.results[0].id, 'patch', { properties: props });
+    else {
+      props.Name = { title: [{ text: { content: name } }] };
+      props.About = { rich_text: [{ text: { content: 'Written by the engine — read only.' } }] };
+      notion('pages', 'post', { parent: { database_id: CFG.db.settings }, properties: props });
+    }
+    SETTINGS_CACHE = null;
+  } catch (e) { Logger.log('status write failed (%s): %s', name, e); }
+}
+
+/* trigger entry points record failures where the app can see them */
+function runSafely(name, fn) {
+  try { return fn(); }
+  catch (e) {
+    setStatus('engine_last_error', fmt(new Date(), 'yyyy-MM-dd HH:mm') + ' · ' + name + ' · ' + String(e.message || e).slice(0, 300));
+    throw e;
+  }
 }
 
 /*
@@ -379,7 +479,12 @@ function saveToday(result, data) {
     certs: data.certs || [],
     projects: data.projects || [],
     stale: data.staleTasks || [],
-    droppedAsNoise: data.droppedAsNoise || 0
+    droppedAsNoise: data.droppedAsNoise || 0,
+    noiseBySource: data.noiseBySource || {},
+    sorted: data.sorted || null,
+    weatherLoc: setText('weather_location', '43.6532,-79.3832'),
+    plainReason: result.plainReason || '',
+    eventsAt: Utilities.formatDate(new Date(), CFG.tz, "yyyy-MM-dd'T'HH:mm:ssXXX")
   };
 
   let json = JSON.stringify(payload);
@@ -437,20 +542,29 @@ function getEvents(from, to) {
 
       // read-only calendars (birthdays, holidays, subscriptions) throw on
       // some of these, so ask carefully
-      let guests = 0, mine = false;
+      let guests = 0, mine = false, status = null;
       try { guests = e.getGuestList().length; } catch (err) {}
       try { mine = e.isOwnedByMe(); } catch (err) {}
+      try { status = e.getMyStatus(); } catch (err) {}
+      // an invitation you said no to is not on your day
+      if (status === CalendarApp.GuestStatus.NO) return;
 
       const allDay = e.isAllDayEvent();
+      // an overnight or multi-day event is shown for the part inside this day
+      const s0 = e.getStartTime(), e0 = e.getEndTime();
+      const s1 = s0 < from ? from : s0, e1 = e0 > to ? to : e0;
+      const carried = s0 < from, runsOn = e0 > to;
       out.push({
         title: e.getTitle(),
         calendar: name,
         allDay: allDay,
-        start: allDay ? 'all day' : fmt(e.getStartTime(), 'HH:mm'),
-        end:   allDay ? '' : fmt(e.getEndTime(), 'HH:mm'),
+        start: allDay ? 'all day' : fmt(s1, 'HH:mm'),
+        end:   allDay ? '' : (runsOn ? '23:59' : fmt(e1, 'HH:mm')),
         // what a person actually reads
-        startLabel: allDay ? 'all day' : clockLabel(e.getStartTime()),
-        endLabel:   allDay ? '' : clockLabel(e.getEndTime()),
+        startLabel: allDay ? 'all day' : (carried ? 'until ' + clockLabel(e1) : clockLabel(s1)),
+        endLabel:   allDay ? '' : (runsOn ? 'past midnight' : clockLabel(e1)),
+        continues: carried,
+        day: fmt(s1, 'EEE MMM d'),
         where: e.getLocation() || '',
         guests: guests,
         mine: mine
@@ -497,47 +611,366 @@ function getEvents(from, to) {
  * ping, Safari, etc.), look at the address bar for '/mail/u/<N>/', and
  * change the number below to match.
  */
+/*
+ * Dec 2026: links now use the same shape Gmail's own API returns for a
+ * thread — ?authuser=<address> picks the account by address (not by
+ * sign-in slot), and thread-f:<decimal id> opens the exact conversation.
+ * The hex id from GmailApp converts with BigInt (V8 runtime supports it).
+ * If a link ever fails, the old numeric form is kept as threadLinkSlot().
+ */
 const GMAIL_U_INDEX = 0;
 
 function threadLink(threadId) {
+  if (!threadId) return '';
+  let dec = '';
+  try { dec = BigInt('0x' + String(threadId)).toString(); } catch (e) { return threadLinkSlot(threadId); }
+  return 'https://mail.google.com/mail/?authuser=' + CFG.email + '#all/thread-f:' + dec;
+}
+
+function threadLinkSlot(threadId) {
   return 'https://mail.google.com/mail/u/' + GMAIL_U_INDEX + '/#all/' + threadId;
 }
 
-function getInbox() {
-  // Which Gmail labels get pulled in alongside the inbox itself — read from
-  // Settings (brief_labels), a comma-separated list, so this is editable
-  // without touching code. Falls back to the original two labels if the
-  // setting is missing or empty, so an unedited setup behaves exactly as
-  // it always has.
-  const labels = String(setText('brief_labels', 'Db/Jobs/Shifts, Db/Banking'))
-    .split(',').map(s => s.trim()).filter(Boolean);
-  const scope = ['in:inbox'].concat(labels.map(l => 'label:"' + l + '"')).join(' OR ');
-  const q = '(' + scope + ') newer_than:2d -category:promotions -category:social';
-  const me = String(CFG.email).toLowerCase();
+/* ═══════════════════ mail rules (v2, Dec 2026) ═══════════════════ */
+/*
+ * One description of each email thread, shared by the brief and by inbox
+ * sorting, so the two can never disagree about what's noise.
+ *
+ * The facts that decide almost everything, in order of how much they say:
+ *   1. Gmail's own tab. Promotions, Social, Forums and Updates hold almost
+ *      all bulk mail; in Dec 2026 none of the work mail was in them.
+ *   2. Bulk headers: List-Unsubscribe, Precedence: bulk/list, Auto-Submitted.
+ *   3. Who it's from: a work domain (toronto.ca), someone on the VIP list,
+ *      someone on the muted list, or you (any of your addresses).
+ *   4. Whether you were addressed: To, Cc, or neither (Bcc / list).
+ * Everything here reads Settings, so the lists change without code:
+ *   my_addresses, work_domains, vip_senders, muted_senders, site_aliases.
+ */
 
-  return GmailApp.search(q, 0, 40).map(thread => {
-    const msgs = thread.getMessages();
-    const last = msgs[msgs.length - 1];
-    const to = (last.getTo() || '').toLowerCase();
-    const cc = (last.getCc() || '').toLowerCase();
+function listSetting(key, dflt) {
+  return String(setText(key, dflt) || '')
+    .split(/[,;\n]/).map(s => s.trim().toLowerCase()).filter(Boolean);
+}
 
-    return {
-      id: thread.getId(),
-      link: threadLink(thread.getId()),
-      subject: thread.getFirstMessageSubject(),
-      from: last.getFrom(),
-      to: last.getTo(),
-      date: fmt(last.getDate(), 'MMM d HH:mm'),
-      unread: thread.isUnread(),
-      count: msgs.length,
-      // the two facts that decide most of it
-      fromMe: (last.getFrom() || '').toLowerCase().indexOf(me) !== -1,
-      direct: to.indexOf(me) !== -1,
-      ccOnly: to.indexOf(me) === -1 && cc.indexOf(me) !== -1,
-      // enough to judge, not the whole body
-      snippet: last.getPlainBody().slice(0, 420).replace(/\s+/g, ' ')
-    };
+/* who you are and who matters — read once per run */
+let SENDER_CTX = null;
+function senderContext() {
+  if (SENDER_CTX) return SENDER_CTX;
+  SENDER_CTX = {
+    me: listSetting('my_addresses', CFG.email + ', aidanavila@toronto.ca'),
+    work: listSetting('work_domains', 'toronto.ca'),
+    vip: listSetting('vip_senders', 'firefighterswithoutborders.org'),
+    muted: listSetting('muted_senders', '')
+  };
+  return SENDER_CTX;
+}
+
+function addrOf(s) {
+  const m = String(s || '').match(/<([^>]+)>/);
+  return (m ? m[1] : String(s || '')).trim().toLowerCase();
+}
+function nameOf(s) {
+  const m = String(s || '').match(/^\s*"?([^"<]+?)"?\s*</);
+  if (m && m[1].trim()) return m[1].trim();
+  const a = addrOf(s);
+  return a ? a.split('@')[0] : '';
+}
+function addrList(s) {
+  return String(s || '').split(',').map(addrOf).filter(Boolean);
+}
+
+/* does an address / display name match an entry like
+   "scott findlay", "scottfindlay@toronto.ca", "toronto.ca" or "@toronto.ca" */
+function senderMatches(list, addr, name) {
+  const a = String(addr || '').toLowerCase(), n = String(name || '').toLowerCase();
+  return (list || []).some(x => {
+    if (!x) return false;
+    const e = x.replace(/^@/, '');
+    if (e.indexOf('@') !== -1) return a === e;
+    if (e.indexOf('.') !== -1) return a.endsWith('@' + e) || a.endsWith('.' + e);
+    return n.indexOf(e) !== -1 || a.split('@')[0].indexOf(e.replace(/\s+/g, '')) !== -1;
   });
+}
+function isMine(addr, ctx) { return (ctx.me || []).indexOf(String(addr || '').toLowerCase()) !== -1; }
+function onWorkDomain(addr, ctx) { return senderMatches(ctx.work, addr, ''); }
+
+const NOISE_FROM = /noreply|no-reply|no_reply|donotreply|do-not-reply|notifications?@|notification@|mailer@|mailer-daemon|automated|receipts?@|billing@|news@|newsletter|digest@|marketing@|promo|hello@|info@|updates?@|e\.ctfs|engage\.|email\./i;
+const NOISE_SUBJECT = /receipt|invoice|your order|order #|order confirm|streak|newsletter|unsubscribe|verify your|security alert|new sign-?in|welcome to|% off|\bsale\b|\bdeal\b|webinar|job alert|new jobs|jobs for you|digest|survey|password|subscription|stats|gold star|results are in|make your picks/i;
+
+/* language that means someone is waiting on you — no bare "?" any more:
+   marketing subjects ask questions all day long */
+const ASKING = /can you|could you|would you|will you|are you (able|available)|is anyone (able|available)|please (send|confirm|let|reply|advise|complete|fill|submit|sign|review|respond)|let me know|get back to me|\bconfirm\b|\brsvp\b|by (mon|tues?|wed|thur?s?|fri|sat|sun|tomorrow|today|end of|eod)|deadline|\bdue\b|waiting (on|for)|follow(ing)? up|need (you|your)|awaiting|request(ing)? (for|that)|your availability|reply by/i;
+const QUESTION_TO_ME = /\?\s*$|\?\s*(thanks|thank you|cheers|best)/i;
+
+/* things that pay you, or stop paying you */
+const IMPORTANT = /\bEOI\b|expression of interest|shift|coverage|schedule|payroll|timesheet|pay stub|payment due|minimum payment|past due|overdue|availability|relief list/i;
+
+/*
+ * The first thing someone actually said, without the greeting, the quoted
+ * history or the signature — so a rules-only brief can still say what an
+ * email is about.
+ */
+function gistOf(body, subject) {
+  let t = String(body || '').replace(/\r/g, '');
+  const cut = t.search(/\n\s*On .{0,120}wrote:|-----Original Message-----|\n\s*From: .+\n|\n_{6,}|\n-- \n|\nSent from my/i);
+  if (cut > 0) t = t.slice(0, cut);
+  t = t.replace(/^\s*>.*$/gm, ' ')
+       .replace(/https?:\/\/\S+/g, ' ')
+       .replace(/\s+/g, ' ').trim();
+  t = t.replace(/^(hi|hey|hello|good (morning|afternoon|evening)|dear|greetings)\b[^,.!:\n]{0,40}[,.!:]\s*/i, '');
+  t = t.replace(/^(all|team|everyone|guys)[,.!:]\s*/i, '');
+  if (!t) return '';
+  const m = t.match(/^(.{20,200}?[.!?])(\s|$)/);
+  let g = (m ? m[1] : t.slice(0, 160)).trim();
+  if (g.length > 160) g = g.slice(0, 157).replace(/\s+\S*$/, '') + '…';
+  if (subject && g.toLowerCase() === String(subject).toLowerCase()) return '';
+  return g;
+}
+
+/*
+ * raw: { id, subject, from, to, cc, date, unread, count, body, tab,
+ *        listUnsub, precedence, autoSubmitted, senders[], mineInThread }
+ * Pure — no Gmail calls — so it can be tested outside Apps Script.
+ */
+function describeThread(raw, ctx) {
+  const fromAddr = addrOf(raw.from), fromName = nameOf(raw.from);
+  const to = addrList(raw.to), cc = addrList(raw.cc);
+  const meIn = list => list.some(a => isMine(a, ctx));
+  const workRecipient = to.concat(cc).some(a => isMine(a, ctx) && onWorkDomain(a, ctx));
+  const fromMe = isMine(fromAddr, ctx);
+  const tab = raw.tab || 'primary';
+  const headerBulk = !!raw.listUnsub || /bulk|list|junk/i.test(raw.precedence || '') ||
+                     /auto-(generated|replied)/i.test(raw.autoSubmitted || '');
+  const work = !fromMe && (onWorkDomain(fromAddr, ctx) || workRecipient);
+  const vip = !fromMe && senderMatches(ctx.vip, fromAddr, fromName);
+  const muted = !fromMe && senderMatches(ctx.muted, fromAddr, fromName);
+  const automated = NOISE_FROM.test(fromAddr) || headerBulk;
+  const bulk = !work && !vip && (tab !== 'primary' || automated);
+  const direct = meIn(to);
+  const ccOnly = !direct && meIn(cc);
+  const m = {
+    id: raw.id,
+    link: raw.link || threadLink(raw.id),
+    subject: raw.subject || '',
+    from: raw.from || '',
+    fromAddr: fromAddr,
+    fromName: fromName,
+    to: raw.to || '',
+    date: raw.date || '',
+    unread: !!raw.unread,
+    count: raw.count || 1,
+    tab: tab,
+    fromMe: fromMe,
+    mineInThread: !!raw.mineInThread,
+    direct: direct,
+    ccOnly: ccOnly,
+    bcc: !direct && !ccOnly,
+    work: work,
+    vip: vip,
+    muted: muted,
+    automated: automated,
+    bulk: bulk,
+    snippet: String(raw.body || '').slice(0, 420).replace(/\s+/g, ' '),
+    gist: gistOf(raw.body, raw.subject)
+  };
+  m.hiring = isHiring(m);
+  m.coverage = !m.bulk && COVERAGE_RE.test(m.subject + ' ' + m.snippet);
+  return m;
+}
+
+/* the brief's first pass: what is certainly noise */
+function isNoise(m) {
+  if (m.muted) return 'muted sender';
+  if (m.fromMe) return 'you spoke last';
+  if (m.hiring) return '';
+  if (m.work || m.vip) return '';
+  if (m.bulk && MONEY_DUE.test(m.subject)) return '';     // a bill still matters
+  if (m.bulk) return 'bulk (' + (m.tab !== 'primary' ? m.tab + ' tab' : 'mailing list') + ')';
+  if (NOISE_FROM.test(m.fromAddr) || NOISE_SUBJECT.test(m.subject)) return 'automated';
+  return '';
+}
+
+function scoreThread(m) {
+  if (isNoise(m)) return -99;
+  let s = 0;
+  if (m.hiring) s += 20;
+  if (m.vip) s += 6;
+  if (m.work) s += 4;
+  if (m.direct) s += 3;
+  if (m.ccOnly || m.bcc) s -= 1;
+  if (m.unread) s += 1;
+  if (m.count > 1) s += 2;
+  if (ASKING.test(m.subject) || ASKING.test(m.snippet)) s += 3;
+  if (IMPORTANT.test(m.subject)) s += 4;
+  if (m.coverage) s += 2;
+  return s;
+}
+
+function triage(inbox) {
+  const keep = [], dropped = [];
+  (inbox || []).forEach(m => {
+    if (scoreThread(m) <= -99) { m.noise = isNoise(m); dropped.push(m); }
+    else { m.triageScore = scoreThread(m); keep.push(m); }
+  });
+  keep.sort((a, b) => b.triageScore - a.triageScore);
+  return { keep: keep.slice(0, 20), droppedCount: dropped.length, dropped: dropped };
+}
+
+function whyItSurfaced(m) {
+  const bits = [];
+  if (m.vip) bits.push('VIP'); else if (m.work) bits.push('work');
+  if (IMPORTANT.test(m.subject)) bits.push('shift or money');
+  if (m.direct) bits.push('to you'); else if (m.ccOnly) bits.push('cc');
+  if (ASKING.test(m.subject) || ASKING.test(m.snippet)) bits.push('asks something');
+  if (m.count > 1) bits.push(m.count + ' messages');
+  return bits.join(' · ');
+}
+
+/*
+ * Which tier a thread belongs to. Rules only — this is what the free brief
+ * runs on, so it is strict about Must know: a person (work, VIP, or a real
+ * sender writing to you) asking or deciding something about you.
+ */
+function tierOf(m) {
+  const subj = String(m.subject || ''), snip = String(m.snippet || '');
+  const text = subj + ' ' + snip;
+  const person = m.work || m.vip || (!m.automated && !m.bulk);
+
+  if (m.hiring) return { tier: 'Must know', why: 'hiring — read this today', hiring: true };
+  if (m.muted) return { tier: null, why: 'muted' };
+
+  if (m.bulk) {
+    return MONEY_DUE.test(subj) ? { tier: 'Remember', why: 'bill or statement' } : { tier: null, why: 'bulk' };
+  }
+
+  if (EOI_RE.test(subj)) return { tier: 'Good to see', why: 'internal job posting' };
+
+  if (m.coverage) {
+    const settled = CONFIRMED.test(snip);
+    return {
+      tier: settled ? null : 'Good to see',
+      why: settled ? 'already approved' : 'coverage still open',
+      coverage: true, settled: settled, site: siteIn(text)
+    };
+  }
+
+  if (MONEY_DUE.test(subj) || (!m.bulk && MONEY_DUE.test(snip))) {
+    return { tier: 'Remember', why: 'bill or statement' };
+  }
+
+  const asks = ASKING.test(text) || (m.direct && QUESTION_TO_ME.test(snip));
+  if ((m.work || m.vip) && AFFECTS_ME.test(text)) {
+    return { tier: 'Must know', why: (m.vip ? 'VIP' : 'work') + ' — concerns you directly' };
+  }
+  if ((m.vip && asks) || (m.work && asks && !m.bcc)) {
+    return { tier: 'Must know', why: (m.vip ? 'VIP' : 'work') + ' — asks something' };
+  }
+  if (person && m.direct && asks) {
+    return { tier: 'Must know', why: 'asks you something' };
+  }
+  if (DEADLINE_RE.test(text) && person) return { tier: 'Remember', why: 'carries a date' };
+  if (m.work || m.vip) return { tier: 'Good to see', why: m.vip ? 'VIP' : 'work, for information' };
+  if (m.direct && person) return { tier: 'Good to see', why: 'to you' };
+  return { tier: 'Good to see', why: whyItSurfaced(m) };
+}
+
+/* site names, plus short forms people actually type ("EO") — Settings
+   site_aliases adds more as "EO=Etobicoke Olympium, AB=Albion" */
+const SITES = ['Etobicoke Olympium', 'Olympium', 'West Mall', 'Lambton', 'Memorial', 'Kipling', 'Whitlam',
+               'Fairfield', 'Albion', 'Gus Ryder', 'Sir Adam Beck', 'Norseman', 'Etobicoke'];
+const SITE_ALIASES = { 'EO': 'Etobicoke Olympium', 'ETOB': 'Etobicoke Olympium', 'PTAC': 'PTAC' };
+
+function siteAliases() {
+  const out = Object.assign({}, SITE_ALIASES);
+  String(setText('site_aliases', '') || '').split(',').forEach(pair => {
+    const kv = pair.split('=');
+    if (kv.length === 2 && kv[0].trim() && kv[1].trim()) out[kv[0].trim().toUpperCase()] = kv[1].trim();
+  });
+  return out;
+}
+
+function siteIn(text) {
+  const t = String(text || '');
+  const aliases = siteAliases();
+  for (const k in aliases) {
+    if (new RegExp('(^|[^A-Za-z])' + k + '([^A-Za-z]|$)').test(t)) return aliases[k];
+  }
+  for (let i = 0; i < SITES.length; i++) {
+    if (new RegExp('\\b' + SITES[i], 'i').test(t)) {
+      return SITES[i] === 'Olympium' ? 'Etobicoke Olympium' : SITES[i];
+    }
+  }
+  return '';
+}
+
+/* ─── reading threads from Gmail (the only part that needs GmailApp) ─── */
+
+/* thread ids in each of Gmail's tabs, for a search scope */
+function tabSets(scope, max) {
+  const out = {};
+  ['promotions', 'social', 'updates', 'forums'].forEach(tab => {
+    out[tab] = {};
+    try {
+      GmailApp.search(scope + ' category:' + tab, 0, max || 200)
+        .forEach(t => { out[tab][t.getId()] = true; });
+    } catch (e) { Logger.log('tab search failed (%s): %s', tab, e); }
+  });
+  return out;
+}
+function tabOf(id, tabs) {
+  if (!tabs) return 'primary';
+  for (const k in tabs) if (tabs[k][id]) return k;
+  return 'primary';
+}
+
+function readThread(thread, msgs, tabs, ctx) {
+  const last = msgs[msgs.length - 1];
+  const hdr = name => { try { return last.getHeader(name) || ''; } catch (e) { return ''; } };
+  let body = '';
+  try { body = last.getPlainBody() || ''; } catch (e) {}
+  const senders = msgs.map(x => addrOf(x.getFrom()));
+  return {
+    id: thread.getId(),
+    subject: thread.getFirstMessageSubject() || '',
+    from: last.getFrom(),
+    to: last.getTo(),
+    cc: last.getCc(),
+    date: fmt(last.getDate(), 'MMM d HH:mm'),
+    dateMs: last.getDate().getTime(),
+    firstMs: msgs[0].getDate().getTime(),
+    unread: thread.isUnread(),
+    count: msgs.length,
+    body: body.slice(0, 3000),
+    tab: tabOf(thread.getId(), tabs),
+    listUnsub: hdr('List-Unsubscribe'),
+    precedence: hdr('Precedence'),
+    autoSubmitted: hdr('Auto-Submitted'),
+    senders: senders,
+    mineInThread: senders.some(a => isMine(a, ctx))
+  };
+}
+
+/* threads + their messages in one batched call, which is much faster */
+function describeThreads(threads, tabs) {
+  const ctx = senderContext();
+  if (!threads.length) return [];
+  const all = GmailApp.getMessagesForThreads(threads);
+  return threads.map((th, i) => {
+    const m = describeThread(readThread(th, all[i], tabs, ctx), ctx);
+    m._thread = th;
+    m._firstMs = all[i][0].getDate().getTime();
+    return m;
+  });
+}
+
+function getInbox() {
+  // Gmail labels the brief still reads after sorting has archived them
+  const labels = String(setText('brief_labels', 'Db/Jobs/Shifts, Db/Banking, Db/Work'))
+    .split(',').map(s => s.trim()).filter(Boolean);
+  const scope = '(' + ['in:inbox'].concat(labels.map(l => 'label:"' + l + '"')).join(' OR ') + ') newer_than:2d';
+  const tabs = tabSets(scope, 100);
+  const threads = GmailApp.search(scope + ' -category:promotions -category:social -category:forums', 0, 60);
+  return describeThreads(threads, tabs).map(m => { delete m._thread; return m; });
 }
 
 /* ═══════════════════════ notion ═══════════════════════ */
@@ -556,6 +989,19 @@ function notion(path, method, body) {
   const code = res.getResponseCode();
   if (code >= 300) throw new Error('Notion ' + code + ': ' + res.getContentText().slice(0, 300));
   return JSON.parse(res.getContentText());
+}
+
+/* every row of a query, following Notion's paging (stops at 1,000) */
+function notionAll(path, body) {
+  const out = [];
+  let cursor;
+  for (let i = 0; i < 10; i++) {
+    const r = notion(path, 'post', Object.assign({}, body, { page_size: 100 }, cursor ? { start_cursor: cursor } : {}));
+    out.push.apply(out, r.results || []);
+    if (!r.has_more) break;
+    cursor = r.next_cursor;
+  }
+  return out;
 }
 
 function getOpenTasks() {
@@ -664,6 +1110,22 @@ function taskAlreadyOfferedFor(threadId) {
     const p = r.results[0];
     return { id: p.id, msgCount: (p.properties.MsgCount || {}).number || 0 };
   } catch (e) { Logger.log('task lookup failed: ' + e); return null; }
+}
+
+/* an open or waiting task with the same name — catches the same request
+   arriving in two different email threads */
+function taskExistsNamed(name) {
+  const n = String(name || '').trim().slice(0, 190);
+  if (!n) return false;
+  try {
+    const r = notion(`databases/${CFG.db.tasks}/query`, 'post', {
+      filter: { and: [
+        { property: 'Name', title: { equals: n } },
+        { or: ['Open', 'Waiting', 'Blocked', 'Needs review'].map(st => ({ property: 'Status', select: { equals: st } })) }
+      ]}, page_size: 1
+    });
+    return r.results.length > 0;
+  } catch (e) { return false; }
 }
 
 function createBriefPage(result, data) {
@@ -1093,7 +1555,7 @@ function quickAdd(body) {
     const props = {
       Name: { title: [{ text: { content: title } }] },
       Status: { select: { name: 'Open' } },
-      Source: { select: { name: 'Manual' } }
+      Source: { select: { name: 'Shortcut' } }
     };
     if (due) props.Due = { date: { start: due } };
     const p = notion('pages', 'post', { parent: { database_id: CFG.db.tasks }, properties: props });
@@ -1267,7 +1729,8 @@ function page(inner) {
 
 function esc(s) {
   return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /* ═══════════════════ location log ═══════════════════ */
@@ -1347,7 +1810,7 @@ function enforceFacts(result, data) {
 
   const h = String(result.headline || '');
   const invented = /\b(working|shift|on shift|event window|no other commitments|free until|booked)\b/i;
-  if (invented.test(h) && !(data.events || []).length) {
+  if (!result.plain && invented.test(h) && !(data.events || []).length) {
     Logger.log('headline described a schedule on an empty day, replaced: %s', h);
     const bits = [];
     const n = (data.attention || []).filter(a => a.tier === 'Must know').length;
@@ -1375,7 +1838,7 @@ apologise, never pad, never narrate your process, never reproach. A quiet day is
 just a quiet day — do not invent significance.
 
 Here is everything gathered, as JSON:
-${JSON.stringify(data).slice(0, 60000)}
+${JSON.stringify(compactForModel(data))}
 
 Reply with ONLY a JSON object, no fences, no preamble:
 
@@ -1438,8 +1901,8 @@ Rules:
       'anthropic-version': '2023-06-01'
     },
     payload: JSON.stringify({
-      model: CFG.model,
-      max_tokens: 8000,
+      model: setText('ai_model', CFG.model),
+      max_tokens: 3000,
       messages: [{ role: 'user', content: prompt }]
     }),
     muteHttpExceptions: true
@@ -1468,6 +1931,20 @@ Rules:
   Logger.log('reply: %s chars, stop_reason %s', text.length, reply.stop_reason);
 
   return parseJsonish(text);
+}
+
+/* only what the writer needs — each email once, trimmed, no duplicates */
+function compactForModel(data) {
+  return {
+    mode: data.mode, date: data.subjectDate,
+    emails: (data.classified || []).map(c => ({
+      threadId: c.id, subject: c.subject, from: c.fromName || c.from, work: c.work, vip: c.vip,
+      toYou: c.direct, ruleTier: c.tier, why: c.why, text: String(c.snippet || '').slice(0, 300)
+    })),
+    openTasks: (data.openTasks || []).map(t => t.name),
+    waitingOn: (data.waiting || []).map(w => w.who + ': ' + w.subject),
+    yesterdayNote: String(data.yesterdayNote || '').slice(0, 300)
+  };
 }
 
 /* $ for one Anthropic API call, from its usage block, at Sonnet 5 rates */
@@ -1596,117 +2073,61 @@ function salvageTruncated(input) {
  * the moment you add a key.
  */
 
-/*
- * Rules decide what's worth thinking about before any credits are spent.
- *
- * Anything scoring -99 is certain noise — an automated sender, a receipt, or
- * a thread where you already replied. Those never reach the model, which
- * makes each call cheaper and leaves it more room for the genuinely
- * ambiguous ones. Borderline threads are kept and passed on: the point is to
- * remove what rules are sure about, not to pre-empt the judgement calls.
- */
-function triage(inbox) {
-  const keep = [], dropped = [];
-  (inbox || []).forEach(m => {
-    const s = scoreThread(m);
-    if (s <= -99) dropped.push(m);
-    else { m.triageScore = s; keep.push(m); }
-  });
-  keep.sort((a, b) => b.triageScore - a.triageScore);
-  return { keep: keep.slice(0, 15), droppedCount: dropped.length };
-}
-
-const NOISE_FROM = /noreply|no-reply|donotreply|do-not-reply|notifications?@|mailer|automated|receipts?@|billing@|news@|digest@/i;
-const NOISE_SUBJECT = /receipt|invoice|your order|order #|statement|streak|newsletter|unsubscribe|verify your|security alert|new sign-?in|welcome to|% off|\bsale\b|\bdeal\b|webinar|job alert|new jobs|digest|survey|password|subscription/i;
-
-/* language that means someone is waiting on you */
-const ASKING = /\?|can you|could you|would you|are you able|please (send|confirm|let|reply|advise|complete|fill)|let me know|get back to me|confirm|rsvp|by (mon|tues?|wed|thur?s?|fri|sat|sun|tomorrow|today|end of)|deadline|due|waiting (on|for)|follow(ing)? up|need (you|your)|awaiting/i;
-
-/* things that pay you, or stop paying you */
-const IMPORTANT = /\bEOI\b|expression of interest|shift|coverage|schedule|payroll|timesheet|pay stub|payment due|minimum payment|past due|overdue/i;
-
-/*
- * Score each thread. The two facts that carry most of the weight are whether
- * you were actually addressed, and whether you spoke last — if you replied
- * most recently, the ball is in their court, whatever the subject says.
- */
-function scoreThread(m) {
-  if (NOISE_FROM.test(m.from || '') || NOISE_SUBJECT.test(m.subject || '')) return -99;
-  if (m.fromMe) return -99;                       // you answered already
-
-  let s = 0;
-  if (m.direct) s += 3;                           // addressed to you
-  if (m.ccOnly) s -= 2;                           // just kept in the loop
-  if (m.unread) s += 2;
-  if (m.count > 1) s += 2;                        // a real back-and-forth
-  if (ASKING.test(m.subject || '')) s += 3;
-  if (ASKING.test(m.snippet || '')) s += 2;
-  if (IMPORTANT.test(m.subject || '')) s += 4;
-  return s;
-}
-
-function whyItSurfaced(m) {
-  const bits = [];
-  if (IMPORTANT.test(m.subject || '')) bits.push('shift or money');
-  if (m.direct) bits.push('addressed to you'); else if (m.ccOnly) bits.push('cc only');
-  if (ASKING.test(m.subject || '') || ASKING.test(m.snippet || '')) bits.push('contains a request');
-  if (m.count > 1) bits.push(m.count + ' messages');
-  if (m.unread) bits.push('unread');
-  return bits.join(' · ');
-}
-
 function buildPlainBrief(data) {
   const events = data.events || [];
   const timed = events.filter(e => !e.allDay);
-  const allDay = events.filter(e => e.allDay).map(e => e.title);
-  const when = data.mode === 'morning' ? 'today' : 'tomorrow';
-
-  const inWindow = (from, to) => timed.filter(e => {
-    const h = parseInt(String(e.start).slice(0, 2), 10);
-    return h >= from && h < to;
-  });
-  const say = list => list.length
-    ? list.map(e => (e.startLabel || e.start) + ' ' + e.title).join('  ·  ')
-    : 'Nothing booked.';
 
   const cls = data.classified || [];
-  const goodToSee = cls.filter(c => c.tier === 'Good to see' && !c.settled);
+  const byId = {};
+  cls.forEach(c => { byId[c.id] = c; });
+  const goodToSee = cls.filter(c => c.tier === 'Good to see' && !c.coverage && !c.settled);
   const openAttn = data.attention || [];
+  const must = openAttn.filter(o => o.tier === 'Must know');
+  const rem = openAttn.filter(o => o.tier === 'Remember');
+  const openCoverage = (data.coverage || []).filter(c => !c.settled);
 
   // factual, no mood: the shape of the day in plain numbers
   const bits = [];
   if (timed.length) {
     const first = timed[0], last = timed[timed.length - 1];
     bits.push(timed.length === 1
-      ? ('one thing booked, ' + (first.startLabel || first.start) + '–' + (first.endLabel || first.end || ''))
+      ? ('1 booked, ' + (first.startLabel || first.start) + (first.endLabel ? '–' + first.endLabel : ''))
       : (timed.length + ' booked, ' + (first.startLabel || first.start) + ' to ' + (last.endLabel || last.startLabel || last.start)));
   } else {
     bits.push('nothing booked');
   }
-  if (openAttn.length) bits.push(openAttn.length + ' needing you');
-  if (goodToSee.length) bits.push(goodToSee.length + ' to glance at');
-  if ((data.openTasks || []).length) bits.push((data.openTasks || []).length + ' open task' + (data.openTasks.length > 1 ? 's' : ''));
+  if ((data.hiring || []).length) bits.push(data.hiring.length + ' hiring');
+  bits.push(must.length ? (must.length + ' needing you') : 'nothing needing you');
+  if (openCoverage.length) bits.push(openCoverage.length + ' coverage open');
+  if (rem.length) bits.push(rem.length + ' to remember');
+  if ((data.openTasks || []).length) bits.push(data.openTasks.length + ' open task' + (data.openTasks.length > 1 ? 's' : ''));
+  const head = bits.join(', ') + '.';
 
-  const asItem = c => ({
-    title: String(c.subject || c.name || '(no subject)').slice(0, 90),
-    line: [c.from, c.why].filter(Boolean).join('  ·  '),
-    link: c.link || c.thread || ''
-  });
+  const lineFor = (o) => {
+    const c = byId[o.threadId] || {};
+    const who = o.from || c.fromName || '';
+    const gist = o.gist || c.gist || '';
+    return [who, gist || o.why].filter(Boolean).join(' — ');
+  };
+  const staleNames = {};
+  (data.staleTasks || []).forEach(n => { staleNames[n] = true; });
 
   return {
-    headline: data.subjectDate + ' — ' + bits.join(', ') + '.',
+    headline: head.charAt(0).toUpperCase() + head.slice(1),
     acts: buildActs(events),
-    mustKnow: openAttn.filter(o => o.tier === 'Must know').map(o => ({
-      id: o.id, title: o.name, line: o.why, link: o.thread
-    })),
-    remember: openAttn.filter(o => o.tier === 'Remember').map(o => ({
-      id: o.id, title: o.name,
-      line: [o.why, o.deadline ? 'by ' + o.deadline : ''].filter(Boolean).join('  ·  '),
+    mustKnow: must.map(o => ({ id: o.id, threadId: o.threadId, title: o.name, line: lineFor(o), link: o.thread })),
+    remember: rem.map(o => ({
+      id: o.id, threadId: o.threadId, title: o.name,
+      line: [lineFor(o), o.deadline ? 'by ' + o.deadline : ''].filter(Boolean).join('  ·  '),
       link: o.thread
     })),
-    goodToSee: goodToSee.map(asItem),
+    goodToSee: goodToSee.map(c => ({
+      threadId: c.id, title: String(c.subject || '(no subject)').slice(0, 90),
+      line: [c.fromName, c.gist || c.why].filter(Boolean).join(' — '),
+      link: c.link
+    })),
     coverage: data.coverage || [],
-    openList: (data.openTasks || []).map(t =>
+    openList: (data.openTasks || []).filter(t => !staleNames[t.name]).map(t =>
       t.name + (t.project ? '  ·  ' + t.project : '') + (t.due ? '  ·  due ' + t.due : '')),
     extractedTasks: []   // never guess at obligations without the model
   };
@@ -1716,7 +2137,8 @@ function buildPlainBrief(data) {
 
 function renderHtml(r, data) {
   const esc = s => String(s || '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const S = {
     body: 'margin:0;padding:28px 20px;background:#FCFCFB;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#2E2C27',
     wrap: 'max-width:620px;margin:0 auto',
@@ -1895,18 +2317,21 @@ function renderHtml(r, data) {
       <p style="font-size:12px;color:#B4B3A8;margin:10px 0 0">Tap to log. Tap again to undo.</p>`;
   }
 
-  const plainNote = r.plain
-    ? `<p style="font-size:12px;line-height:1.6;color:#B4B3A8;margin:34px 0 0;
-         border-top:1px solid #E4E3DC;padding-top:14px">
-         Sorted by rules, not written${r.plainReason ? ' &mdash; ' + esc(r.plainReason) : ''}.${
-         data.droppedAsNoise ? ' ' + data.droppedAsNoise + ' thread' +
-           (data.droppedAsNoise === 1 ? '' : 's') + ' dropped as noise before reading.' : ''}</p>`
-    : (data.droppedAsNoise
-        ? `<p style="font-size:12px;line-height:1.6;color:#B4B3A8;margin:34px 0 0;
-             border-top:1px solid #E4E3DC;padding-top:14px">
-             ${data.droppedAsNoise} thread${data.droppedAsNoise === 1 ? '' : 's'}
-             dropped as noise by rules before reading.</p>`
-        : '');
+  // the footer: how it was built, what was left out, what sorting did
+  const noiseTop = Object.keys(data.noiseBySource || {})
+    .sort((a, b) => data.noiseBySource[b] - data.noiseBySource[a]).slice(0, 4)
+    .map(k => esc(k) + ' (' + data.noiseBySource[k] + ')').join(', ');
+  const sortLine = data.sorted && data.sorted.total
+    ? `Inbox sorting filed ${data.sorted.total} since ${esc(data.sorted.sinceLabel || 'the last brief')}${
+        data.sorted.top ? ' — ' + esc(data.sorted.top) : ''}.`
+    : '';
+  const footBits = [];
+  footBits.push(r.plain ? ('Built by rules' + (r.plainReason ? ' — ' + esc(r.plainReason) : ', at no cost') + '.')
+                        : 'Written with AI.');
+  if (data.droppedAsNoise) footBits.push(`${data.droppedAsNoise} newsletter${data.droppedAsNoise === 1 ? '' : 's'} and alerts left out${noiseTop ? ': ' + noiseTop : ''}.`);
+  if (sortLine) footBits.push(sortLine);
+  const plainNote = `<p style="font-size:12px;line-height:1.6;color:#8A8980;margin:34px 0 0;
+       border-top:1px solid #E4E3DC;padding-top:14px">${footBits.join('<br>')}</p>`;
 
   return `<div style="${S.body}"><div style="${S.wrap}">
     <p style="${S.date}">${esc(data.subjectDate)}</p>
@@ -1935,75 +2360,11 @@ function renderHtml(r, data) {
 /* ═══════════════════ tiers ═══════════════════ */
 
 const CONFIRMED = /\b(approved|confirmed|i confirm|sounds good|shift change is approved|coded (it )?(for|as) pel|all set|thank you for arranging)\b/i;
-const COVERAGE_RE = /shift (coverage|swap)|cover(ing|age)?( for)? (my|the|this)? ?shift|\bPEL\b|looking for coverage|coverage for|swapping shifts/i;
+const COVERAGE_RE = /shift (coverage|swap)|cover(ing|age|ege)\b|cover (my|a|the|this|for)\b|\bPEL\b|swapping shifts|\bshift swap\b|pick ?up (my|a|this|the) shift|anyone (able|available) to (work|cover)|\b(LG|PIC|INST|APA) (shift|needed|coverage)|lifeguards? needed/i;
 const EOI_RE = /\bEOI\b|expression of interest/i;
 const DEADLINE_RE = /\bby (mon|tues?|wed|thur?s?|fri|sat|sun)\w*\b|\bby (the )?\d{1,2}(st|nd|rd|th)?\b|\bdue (on |date )?\w+ ?\d{0,2}|\bbefore \w+ \d{1,2}|\bdeadline\b|payment due|minimum payment|expir(es|ing)/i;
-const AFFECTS_ME = /staffing|position|posting|opportunit|assignment|training|certificat|recertif|payroll|pay rate|schedule change|policy|mandatory|required|must complete|permit/i;
+const AFFECTS_ME = /staffing|position|posting|opportunit|assignment|training|in-?service|certificat|recertif|payroll|pay rate|schedule|availability|relief list|policy|mandatory|required|must complete|permit|\bquest\b|exam\b|evaluation|performance review/i;
 const MONEY_DUE = /statement|payment (is )?due|minimum payment|amount owing|balance|invoice|renew(s|al|ing)?|expir(es|ing)/i;
-
-const SITES = ['Olympium', 'West Mall', 'Lambton', 'Memorial', 'Kipling', 'Whitlam',
-               'Fairfield', 'Etobicoke', 'Sir Adam Beck', 'Norseman'];
-
-function siteIn(text) {
-  for (let i = 0; i < SITES.length; i++) {
-    if (new RegExp('\\b' + SITES[i], 'i').test(text)) return SITES[i];
-  }
-  return '';
-}
-
-/*
- * Which tier a thread belongs to.
- *
- * Coverage is its own path because it's most of the volume: still open means
- * you might answer, already settled means you don't need the thread at all —
- * but it does belong in the day's coverage line.
- */
-function tierOf(m) {
-  const subj = String(m.subject || ''), snip = String(m.snippet || '');
-  const text = subj + ' ' + snip;
-
-  // checked first: a hiring email outranks everything else in here
-  if (isHiring(m)) {
-    return { tier: 'Must know', why: 'hiring — read this today', hiring: true };
-  }
-
-  if (EOI_RE.test(subj)) {
-    return { tier: 'Good to see', why: 'internal job posting' };
-  }
-
-  if (COVERAGE_RE.test(text)) {
-    const settled = CONFIRMED.test(snip);
-    return {
-      tier: settled ? null : 'Good to see',
-      why: settled ? 'already approved' : 'coverage still open',
-      coverage: true, settled: settled, site: siteIn(text)
-    };
-  }
-
-  // money with a date attached belongs in Remember, not Must know — it wants
-  // watching, not answering
-  if (MONEY_DUE.test(subj) || MONEY_DUE.test(snip)) {
-    return { tier: 'Remember', why: 'money with a date' };
-  }
-
-  if (AFFECTS_ME.test(text)) {
-    return { tier: 'Must know', why: 'concerns your work directly' };
-  }
-
-  if (m.direct && ASKING.test(text)) {
-    return { tier: 'Must know', why: 'addressed to you, and asks something' };
-  }
-
-  if (DEADLINE_RE.test(text)) {
-    return { tier: 'Remember', why: 'carries a date' };
-  }
-
-  if (m.direct) {
-    return { tier: 'Good to see', why: 'addressed to you' };
-  }
-
-  return { tier: 'Good to see', why: whyItSurfaced(m) };
-}
 
 /* a rough date out of "by Thursday", "due Aug 3", "payment due June 3" */
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -2042,7 +2403,7 @@ function attentionRows(status) {
     : undefined;
   const r = notion(`databases/${CFG.db.attention}/query`, 'post', {
     filter: filter, sorts: [{ timestamp: 'created_time', direction: 'ascending' }],
-    page_size: 60
+    page_size: 100
   });
   return r.results.map(p => ({
     id: p.id,
@@ -2054,8 +2415,65 @@ function attentionRows(status) {
     deadline: ((p.properties.Deadline || {}).date || {}).start || '',
     why: txt(p.properties.Why),
     msgCount: (p.properties.MsgCount || {}).number || 0,
-    created: p.created_time || ''
+    created: p.created_time || '',
+    gist: txt(p.properties.Gist),
+    from: txt(p.properties.From),
+    snoozed: ((p.properties['Snoozed until'] || {}).date || {}).start || ''
   }));
+}
+
+/* which Gmail tab one message sits in — 4 tiny searches, so use sparingly */
+function tabOfMessage(msg) {
+  let id = '';
+  try { id = String(msg.getHeader('Message-ID') || '').replace(/[<>]/g, '').trim(); } catch (e) {}
+  if (!id) return 'primary';
+  const tabs = ['promotions', 'social', 'updates', 'forums'];
+  for (let i = 0; i < tabs.length; i++) {
+    try { if (GmailApp.search('rfc822msgid:' + id + ' category:' + tabs[i], 0, 1).length) return tabs[i]; }
+    catch (e) {}
+  }
+  return 'primary';
+}
+
+/* Open and not snoozed past today — what the brief should actually show */
+function visibleAttention(rows, todayIso) {
+  return (rows || []).filter(o => !o.snoozed || o.snoozed <= todayIso);
+}
+
+/*
+ * One-time clean-up for the Dec 2026 rules: anything still Open that the
+ * new rules call noise (newsletters, alerts, receipts filed as Must know by
+ * the old rules) is closed as Expired. Runs once, then remembers it did.
+ */
+function reclassifyOpenAttention(open) {
+  if (PROP.getProperty('ATTN_V2_DONE')) return 0;
+  const ctx = senderContext();
+  const today = fmt(new Date(), 'yyyy-MM-dd');
+  let closed = 0;
+  open.forEach(o => {
+    if (!o.threadId) return;
+    try {
+      const th = GmailApp.getThreadById(o.threadId);
+      if (!th) return;
+      const msgs = th.getMessages();
+      const tab = tabOfMessage(msgs[msgs.length - 1]);
+      const tabs = {}; if (tab !== 'primary') { tabs[tab] = {}; tabs[tab][th.getId()] = true; }
+      const m = describeThread(readThread(th, msgs, tabs, ctx), ctx);
+      const t = tierOf(m);
+      if (isNoise(m) || !t.tier || t.tier === 'Good to see') {
+        notion('pages/' + o.id, 'patch', { properties: {
+          Status: { select: { name: 'Expired' } },
+          'Cleared at': { date: { start: today } },
+          Why: { rich_text: [{ text: { content: 'cleared by the Dec 2026 rules — ' + (isNoise(m) || t.why || 'not for you') } }] }
+        }});
+        o.status = 'Expired';
+        closed++;
+      }
+    } catch (e) { Logger.log('reclassify failed for %s: %s', o.name, e); }
+  });
+  PROP.setProperty('ATTN_V2_DONE', today);
+  Logger.log('reclassified the register: %s closed as noise', closed);
+  return closed;
 }
 
 /*
@@ -2082,9 +2500,13 @@ function attentionRowForThread(threadId) {
 }
 
 /* file anything new, and clear anything you've since answered or that has expired */
-function syncAttention(classified) {
+function syncAttention(classified, noiseIds) {
   let open = [];
   try { open = attentionRows('Open'); } catch (e) { Logger.log('attention read failed: ' + e); return []; }
+  safe(() => reclassifyOpenAttention(open), 0);
+  open = open.filter(o => o.status === 'Open');
+  const noise = {};
+  (noiseIds || []).forEach(id => { noise[id] = true; });
 
   // 1. clear the ones you've dealt with
   const today = fmt(new Date(), 'yyyy-MM-dd');
@@ -2105,13 +2527,13 @@ function syncAttention(classified) {
         if (th) {
           const msgs = th.getMessages();
           liveCount = msgs.length;
-          const last = msgs[msgs.length - 1].getFrom().toLowerCase();
-          if (last.indexOf(String(CFG.email).toLowerCase()) !== -1) nowStatus = 'Replied';
+          if (isMine(addrOf(msgs[msgs.length - 1].getFrom()), senderContext())) nowStatus = 'Replied';
         }
       }
     } catch (e) {}
+    if (!nowStatus && o.threadId && noise[o.threadId]) nowStatus = 'Expired';
     if (!nowStatus && o.tier === 'Remember' && o.deadline && o.deadline < today) nowStatus = 'Expired';
-    if (!nowStatus && o.created) {
+    if (!nowStatus && o.created && !(o.snoozed && o.snoozed > today)) {
       const ageDays = (Date.now() - new Date(o.created).getTime()) / 86400000;
       if (ageDays > staleDays) nowStatus = 'Expired';
     }
@@ -2148,7 +2570,9 @@ function syncAttention(classified) {
       Thread: c.link ? { url: c.link } : undefined,
       ThreadId: { rich_text: [{ text: { content: String(c.id) } }] },
       Why:    { rich_text: [{ text: { content: String(c.why || '').slice(0, 190) } }] },
-      MsgCount: { number: c.count || 1 }
+      MsgCount: { number: c.count || 1 },
+      Gist:   { rich_text: [{ text: { content: String(c.gist || '').slice(0, 300) } }] },
+      From:   { rich_text: [{ text: { content: String(c.fromName || '').slice(0, 120) } }] }
     };
     const dl = deadlineIn((c.subject || '') + ' ' + (c.snippet || ''));
     if (dl) props.Deadline = { date: { start: dl } };
@@ -2172,7 +2596,7 @@ function syncAttention(classified) {
     // else: concluded, nothing new since — leave it alone
   });
 
-  try { return attentionRows('Open'); } catch (e) { return []; }
+  try { return visibleAttention(attentionRows('Open'), today); } catch (e) { return []; }
 }
 
 /* ═══════════════════ invitations and proposed events ═══════════════════ */
@@ -2371,8 +2795,7 @@ function settings() {
   if (SETTINGS_CACHE) return SETTINGS_CACHE;
   const out = {};
   try {
-    const r = notion(`databases/${CFG.db.settings}/query`, 'post', { page_size: 40 });
-    r.results.forEach(p => {
+    notionAll(`databases/${CFG.db.settings}/query`, {}).forEach(p => {
       out[txt(p.properties.Name)] = {
         text: txt(p.properties.Value),
         date: ((p.properties['Date value'] || {}).date || {}).start || '',
@@ -2545,7 +2968,7 @@ const CLOSING = /^(thanks|thank you|great|perfect|sounds good|will do|got it|no 
 
 function waitingOn(todayIso) {
   const minDays = setNum('waiting_after_days', 3);
-  const me = String(CFG.email).toLowerCase();
+  const ctx = senderContext();
   const now = new Date();
 
   let threads = [];
@@ -2560,8 +2983,7 @@ function waitingOn(todayIso) {
     try { msgs = th.getMessages(); } catch (e) { return; }
     if (!msgs.length) return;
     const last = msgs[msgs.length - 1];
-    const from = (last.getFrom() || '').toLowerCase();
-    if (from.indexOf(me) === -1) return;                 // they answered already
+    if (!isMine(addrOf(last.getFrom()), ctx)) return;   // they answered already
 
     const subject = th.getFirstMessageSubject() || '';
     // a forward is a hand-off, not a question
@@ -2575,7 +2997,7 @@ function waitingOn(todayIso) {
     mine = mine.slice(0, 700).trim();
 
     // speaking last only counts if you asked for something
-    if (!ASKING.test(mine)) return;
+    if (!ASKING.test(mine) && mine.indexOf('?') === -1) return;
     // "thanks, sounds good" is closing a thread, not opening one
     if (CLOSING.test(mine) && mine.indexOf('?') === -1) return;
 
@@ -2587,7 +3009,7 @@ function waitingOn(todayIso) {
     let who = '';
     to.split(',').forEach(addr => {
       const a = addr.trim();
-      if (!a || a.toLowerCase().indexOf(me) !== -1 || who) return;
+      if (!a || isMine(addrOf(a), ctx) || who) return;
       const named = a.match(/^"?([^"<]+?)"?\s*</);
       who = named ? named[1].trim() : a.replace(/[<>]/g, '');
     });
@@ -2606,113 +3028,327 @@ function waitingOn(todayIso) {
   return list.slice(0, 10);
 }
 
-/* ═══════════════════════ inbox sorting ═══════════════════════ */
+/* ═══════════════════════ inbox sorting (v2, Dec 2026) ═══════════════════════ */
 /*
- * Rules only — no judgement, no API key. It is deliberately timid: it
- * won't touch anything starred, anything marked important, anything that
- * has more than one message (a back-and-forth means a person), or anything
- * that looks like a login code.
+ * Files mail out of the inbox under Db/… labels. Every filed thread keeps
+ * its label, so nothing is lost: open the label to find it again.
  *
- * LEAVE DRY_RUN TRUE for the first run. Run sortInbox by hand, read the
- * log, and only set it to false once you agree with every line.
+ * Settings:
+ *   sort_mode         on | preview | off       (default on)
+ *   sort_every_hours  1, 2, 4, 6, 8 or 12      (default 1)
+ *
+ * Never touched, whatever the rules say:
+ *   starred mail · anything you've written in (a conversation) · hiring mail ·
+ *   one-time codes and security warnings · VIP senders.
+ * Work mail (toronto.ca, or sent to your work address) and shift coverage
+ * get a label but stay in the inbox.
+ *
+ * Functions you can run by hand in Apps Script:
+ *   previewSort   — logs what a run would do, changes nothing
+ *   sortInbox     — the hourly job
+ *   sortBacklog   — files the old inbox in batches, continuing by itself
+ *                   every 2 hours until done (runSortBacklogStop to cancel)
+ *   undoSortLabel — moves one label's threads back to the inbox
  */
 
-const DRY_RUN = true;
+const NEVER_TOUCH = /verification|verify your|security code|sign-?in (code|link)|one-?time (code|password)|\b2fa\b|two-factor|reset your password|confirm your (email|account)|suspicious|unusual (sign|activity)|was this you|new device|login attempt/i;
 
-const NEVER_TOUCH = /verification|verify your|security code|one-?time (code|password)|2fa|two-factor|reset your password|confirm your (email|account)|suspicious|unusual sign|was this you/i;
+const MONEY_MOVED_RE = /thank you for your payment|payment (received|confirm|posted|processed)|payment was received|thanks for your payment|has been (successfully )?deposited|e-?transfer.*(deposited|accepted|sent)|you('ve| have) (sent|received) (money|\$)|direct deposit/i;
+const STATEMENT_RE = /statement|payment (is )?due|minimum payment|balance|credit card|overdraft|credit score|bill is ready|e-?bill/i;
+const BANK_FROM = /canadiantire|ctfs|triangle|\brbc\b|royalbank|ib\.rbc|scotiabank|tangerine|\btd\b|tdbank|cibc|bmo\b|simplii|interac|clearscore|wealthsimple|eq ?bank|koho/i;
+const RECEIPT_FROM = /receipts?@|billing@|orders?@|invoices?@|payments?@|paypal|xsolla|shopify|squareup|square\.com|txn-email|no_reply@email\.apple|forms@|stripe|uber\.com|doordash|skip(the)?dishes/i;
+const RECEIPT_SUBJ = /receipt|invoice|your order|order (#|conf|number)|payment (received|confirm)|purchase|you were billed|transaction|subscription (renew|confirm)|thank you for your (order|purchase)|reçu|\$\d+(\.\d\d)? ?(cad|usd)/i;
+const JOBS_FROM = /linkedin|indeed|glassdoor|ziprecruiter|workopolis|jobbank|monster|jobs?@|jobalerts|talent\.com|eluta|simplyhired/i;
+const STREAKS_FROM = /duolingo|chess\.com|yousician|habitica|strava|headspace|calm\.com|fitbit|myfitnesspal|nike|peloton/i;
+const SOCIAL_FROM = /nextdoor|facebook|facebookmail|instagram|meetup|pinterest|snapchat|tiktok|twitter|x\.com|reddit|discord|bereal|google-maps-noreply|maps-noreply/i;
+const GAMES_FROM = /espn|espnmail|fantasy|playstation|xbox|nintendo|steam|epicgames|pokemon|niantic|ea\.com/i;
+const DEV_FROM = /github|vercel|supabase|notion\.so|mail\.notion|netlify|cloudflare|cloudplatform|google cloud|firebase|anthropic|openai|figma/i;
+const ACCOUNT_RE = /account (data|activity|update|will be deleted|security)|shared some google account data|privacy policy|terms of (service|use) update|your data|access to your account|password (changed|updated)/i;
+const NEWS_SUBJ = /newsletter|digest|weekly round|this week in|top stories|bulletin|what'?s new|edition|monthly update/i;
+const SHIFT_RE = /\bEOI\b|expression of interest|shift (available|offer|opportunit|availability)|available shift|coverage needed|casual (call|shift)|open shift|relief list|shift availability/i;
 
 /*
- * archive:false means label it but leave it in the inbox.
- *
- * Anything archived here that should still reach the brief must be listed
- * in the brief_labels Settings value (Settings tab in the app, or the
- * ai_spend_month-style row directly in Notion), or the brief simply won't
- * see it — it searches the inbox, and archiving takes a thread out of it.
+ * The rule book: first match wins. `archive` may be true, false, or a
+ * function of the thread. Order matters — specific before general.
  */
 const SORT_RULES = [
-  { label: 'Db/Jobs/Shifts', archive: true,
-    subject: /\bEOI\b|expression of interest|shift (available|offer|opportunit)|available shift|coverage needed|casual (call|shift)|open shift/i },
-
-  // money that has already moved — file it, never mention it
-  { label: 'Db/Banking', archive: true,
-    subject: /thank you for your payment|payment (received|confirm|posted)|payment was received|thanks for your payment/i },
-
-  // money that hasn't moved yet — file it, but leave it where you'll see it
-  { label: 'Db/Banking', archive: false,
-    from: /canadiantire|ctfs|triangle|\brbc\b|royalbank|scotiabank|tangerine/i,
-    subject: /statement|payment (is )?due|minimum payment|balance|credit card|e-?transfer|deposit|withdrawal|overdraft/i },
-
-  // your own briefs: visible for a few days, then filed
-  { label: 'Db/Briefs', archive: true, olderThanDays: 3,
-    subject: /^(Today|Tomorrow)\s*[·\-]|^Week ending/ },
-
-  { label: 'Db/Receipts', archive: true,
-    from: /receipts?@|billing@|orders?@|invoices?@|payments?@|paypal|xsolla|shopify|squareup/i,
-    subject: /receipt|invoice|your order|order (#|conf)|payment (received|confirm)|purchase|you were billed|transaction|subscription (renew|confirm)/i },
-
-  { label: 'Db/Streaks', archive: true,
-    from: /duolingo|chess\.com|yousician|habitica|strava|headspace/i,
-    subject: /streak|daily goal|keep it up|don'?t break|practice reminder|on a roll|your lesson/i },
-
-  { label: 'Db/Jobs/Alerts', archive: true,
-    from: /linkedin|indeed|glassdoor|ziprecruiter|workopolis|jobs?@/i,
-    subject: /job alert|new jobs|jobs for you|hiring|recommended for you|apply now|matches your/i },
-
-  { label: 'Db/Social', archive: true,
-    from: /nextdoor|facebook|instagram|meetup|pinterest/i,
-    subject: /mentioned you|new post|invitation|friend request|liked your|new follower|is now on/i },
-
-  { label: 'Db/News', archive: true,
-    subject: /newsletter|digest|weekly round|this week in|top stories|bulletin|what'?s new/i }
+  { label: 'Db/Briefs',      archive: true, olderThanDays: 3, own: true,
+    when: m => m.fromMe && /^(Today|Tomorrow)\s*[·\-]|^Week ending/.test(m.subject) },
+  { label: 'Db/Muted',       archive: true,  when: m => m.muted },
+  { label: 'Db/Work',        archive: false, when: m => m.work || m.coverage },
+  { label: 'Db/Jobs/Shifts', archive: false, when: m => SHIFT_RE.test(m.subject) },
+  { label: 'Db/Banking',     archive: true,  when: m => MONEY_MOVED_RE.test(m.subject) },
+  { label: 'Db/Banking',     archive: false, when: m => BANK_FROM.test(m.fromAddr) || (m.bulk && STATEMENT_RE.test(m.subject)) },
+  { label: 'Db/Receipts',    archive: true,  when: m => RECEIPT_FROM.test(m.fromAddr) || (m.automated && RECEIPT_SUBJ.test(m.subject)) },
+  { label: 'Db/Accounts',    archive: false, when: m => m.automated && ACCOUNT_RE.test(m.subject) },
+  { label: 'Db/Jobs/Alerts', archive: true,  when: m => JOBS_FROM.test(m.fromAddr) },
+  { label: 'Db/Streaks',     archive: true,  when: m => STREAKS_FROM.test(m.fromAddr) },
+  { label: 'Db/Social',      archive: true,  when: m => SOCIAL_FROM.test(m.fromAddr) || m.tab === 'social' },
+  { label: 'Db/Games',       archive: true,  when: m => GAMES_FROM.test(m.fromAddr) },
+  { label: 'Db/Dev',         archive: m => !/fail|error|down|alert|action required/i.test(m.subject),
+                                             when: m => DEV_FROM.test(m.fromAddr) && m.automated },
+  { label: 'Db/Promos',      archive: true,  when: m => m.tab === 'promotions' },
+  { label: 'Db/News',        archive: true,  when: m => m.tab === 'forums' || (m.bulk && NEWS_SUBJ.test(m.subject)) },
+  { label: 'Db/Updates',     archive: true,  when: m => m.tab === 'updates' && m.automated }
 ];
 
-function sortInbox() {
-  const threads = GmailApp.search('in:inbox -is:starred -is:important newer_than:14d', 0, 150);
-  const tally = {};
-  let touched = 0;
-
-  Logger.log(DRY_RUN ? '=== DRY RUN — nothing will change ===' : '=== filing for real ===');
-
-  threads.forEach(th => {
-    const msgs = th.getMessages();
-    if (msgs.length > 1) return;                         // a conversation means a person
-    const from = msgs[0].getFrom();
-    const subject = th.getFirstMessageSubject() || '';
-    if (NEVER_TOUCH.test(subject)) return;
-
-    for (let i = 0; i < SORT_RULES.length; i++) {
-      const r = SORT_RULES[i];
-      if (!((r.from && r.from.test(from)) || (r.subject && r.subject.test(subject)))) continue;
-
-      // some rules only apply once a thread has aged — briefs stay put for a few days
-      if (r.olderThanDays) {
-        const ageDays = (Date.now() - msgs[0].getDate().getTime()) / 86400000;
-        if (ageDays < r.olderThanDays) break;
-      }
-
-      const key = r.label + (r.archive ? '' : '  (kept in inbox)');
-      tally[key] = (tally[key] || 0) + 1;
-      touched++;
-
-      if (DRY_RUN) {
-        Logger.log('  [%s]%s  %s — %s', r.label, r.archive ? '' : ' KEEP',
-          from.slice(0, 34), subject.slice(0, 52));
-      } else {
-        labelFor(r.label).addToThread(th);
-        if (r.archive) th.moveToArchive();
-      }
-      break;                                             // first matching rule wins
+/* what to do with one described thread — pure, so it can be tested */
+function sortDecision(m, opts) {
+  opts = opts || {};
+  if (m.starred) return { skip: 'starred' };
+  if (NEVER_TOUCH.test(m.subject)) return { skip: 'security or sign-in mail' };
+  if (m.hiring) return { skip: 'hiring' };
+  if (m.vip) return { skip: 'VIP' };
+  for (let i = 0; i < SORT_RULES.length; i++) {
+    const r = SORT_RULES[i];
+    if (!r.own && m.mineInThread) return { skip: 'you wrote in this thread' };
+    if (!r.when(m)) continue;
+    if (r.olderThanDays) {
+      const age = ((opts.now || Date.now()) - (m._firstMs || 0)) / 86400000;
+      if (age < r.olderThanDays) return { skip: 'too new for ' + r.label };
     }
-  });
-
-  Logger.log('---');
-  Object.keys(tally).forEach(k => Logger.log('%s — %s', k, tally[k]));
-  Logger.log('%s of %s threads%s', touched, threads.length,
-    DRY_RUN ? ' would be filed. Set DRY_RUN = false to do it.' : ' filed.');
+    const archive = typeof r.archive === 'function' ? !!r.archive(m) : !!r.archive;
+    return { label: r.label, archive: archive };
+  }
+  return { skip: 'no rule' };
 }
 
+function sortMode() {
+  const v = String(setText('sort_mode', 'on')).toLowerCase().trim();
+  return v === 'off' ? 'off' : (v === 'preview' || v === 'dry' ? 'preview' : 'on');
+}
+
+const LABEL_CACHE = {};
 function labelFor(name) {
-  return GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
+  if (!LABEL_CACHE[name]) LABEL_CACHE[name] = GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
+  return LABEL_CACHE[name];
+}
+
+/* apply decisions in batches of 100 — far fewer Gmail calls than one by one */
+function applySort(plan, preview) {
+  const byLabel = {}, toArchive = [];
+  plan.forEach(p => {
+    (byLabel[p.d.label] = byLabel[p.d.label] || []).push(p.m._thread);
+    if (p.d.archive) toArchive.push(p.m._thread);
+  });
+  if (preview) return;
+  Object.keys(byLabel).forEach(name => {
+    const list = byLabel[name];
+    for (let i = 0; i < list.length; i += 100) labelFor(name).addToThreads(list.slice(i, i + 100));
+  });
+  for (let i = 0; i < toArchive.length; i += 100) GmailApp.moveThreadsToArchive(toArchive.slice(i, i + 100));
+}
+
+function sortThreads(threads, scope, preview) {
+  const tabs = tabSets(scope, 500);
+  const starred = {};
+  try { GmailApp.search(scope + ' is:starred', 0, 200).forEach(t => { starred[t.getId()] = true; }); } catch (e) {}
+  const plan = [], tally = {}, skipped = {};
+  let kept = 0;
+  for (let i = 0; i < threads.length; i += 50) {
+    describeThreads(threads.slice(i, i + 50), tabs).forEach(m => {
+      m.starred = !!starred[m.id];
+      const d = sortDecision(m);
+      if (d.skip) { skipped[d.skip] = (skipped[d.skip] || 0) + 1; return; }
+      plan.push({ m: m, d: d });
+      const key = d.label + (d.archive ? '' : ' (kept in inbox)');
+      tally[key] = (tally[key] || 0) + 1;
+      if (!d.archive) kept++;
+      if (preview) Logger.log('  %s%s  %s — %s', d.label, d.archive ? '' : ' KEEP',
+                              m.fromAddr.slice(0, 34), m.subject.slice(0, 60));
+    });
+  }
+  applySort(plan, preview);
+  return { plan: plan, tally: tally, skipped: skipped, kept: kept };
+}
+
+function sortInbox() {
+  return runSafely('sortInbox', () => {
+    const mode = sortMode();
+    if (mode === 'off') { Logger.log('sort_mode is off'); return; }
+    const preview = mode === 'preview';
+    const days = PROP.getProperty('SORT_FIRST_DONE') ? 2 : 14;
+    const scope = 'in:inbox newer_than:' + days + 'd';
+    const threads = GmailApp.search(scope, 0, 300);
+    Logger.log(preview ? '=== PREVIEW — nothing will change ===' : '=== sorting %s threads ===', threads.length);
+    const out = sortThreads(threads, scope, preview);
+    Logger.log('filed: %s', JSON.stringify(out.tally));
+    Logger.log('left alone: %s', JSON.stringify(out.skipped));
+    if (!preview) {
+      PROP.setProperty('SORT_FIRST_DONE', '1');
+      recordSort(out.tally);
+    }
+    safe(hiringWatch, null);
+    safe(refreshTodayEvents, null);
+  });
+}
+
+function previewSort() {
+  const scope = 'in:inbox newer_than:14d';
+  const threads = GmailApp.search(scope, 0, 300);
+  const out = sortThreads(threads, scope, true);
+  Logger.log('--- would file: %s', JSON.stringify(out.tally));
+  Logger.log('--- would leave alone: %s', JSON.stringify(out.skipped));
+}
+
+/* running tally since the last brief, read and reset by the brief */
+function recordSort(tally) {
+  let acc = {};
+  try { acc = JSON.parse(PROP.getProperty('SORT_TALLY') || '{}'); } catch (e) {}
+  acc.counts = acc.counts || {};
+  acc.since = acc.since || fmt(new Date(), 'yyyy-MM-dd HH:mm');
+  Object.keys(tally).forEach(k => {
+    const label = k.replace(' (kept in inbox)', '').replace(/^Db\//, '');
+    acc.counts[label] = (acc.counts[label] || 0) + tally[k];
+  });
+  PROP.setProperty('SORT_TALLY', JSON.stringify(acc));
+  const total = Object.keys(acc.counts).reduce((a, k) => a + acc.counts[k], 0);
+  setStatus('sort_last_run', fmt(new Date(), 'yyyy-MM-dd HH:mm') + ' · ' + total + ' filed since ' + acc.since);
+}
+
+function lastSortSummary() {
+  let acc = {};
+  try { acc = JSON.parse(PROP.getProperty('SORT_TALLY') || '{}'); } catch (e) {}
+  PROP.deleteProperty('SORT_TALLY');
+  const counts = acc.counts || {};
+  const keys = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+  const total = keys.reduce((a, k) => a + counts[k], 0);
+  if (!total) return null;
+  return {
+    total: total,
+    since: acc.since || '',
+    sinceLabel: acc.since ? 'the last brief' : '',
+    counts: counts,
+    top: keys.slice(0, 4).map(k => counts[k] + ' ' + k.toLowerCase()).join(', ')
+  };
+}
+
+/*
+ * The old inbox, filed in batches. Only the four bulk tabs are touched;
+ * Primary is left exactly as it is. Each run takes at most ~4 minutes and
+ * then schedules itself 2 hours later, which keeps the whole thing inside
+ * Apps Script's daily time allowance. Progress is in the log and in
+ * Settings → sort_backlog.
+ */
+function sortBacklog() {
+  const started = Date.now();
+  const tabsOrder = ['promotions', 'social', 'forums', 'updates'];
+  let state = {};
+  try { state = JSON.parse(PROP.getProperty('BACKLOG_STATE') || '{}'); } catch (e) {}
+  state.done = state.done || 0;
+  state.skipOffset = state.skipOffset || {};
+  let finished = true;
+
+  for (let t = 0; t < tabsOrder.length; t++) {
+    const tab = tabsOrder[t];
+    while (Date.now() - started < 4 * 60 * 1000) {
+      const scope = 'in:inbox category:' + tab + ' older_than:2d';
+      const offset = state.skipOffset[tab] || 0;
+      const threads = GmailApp.search(scope, offset, 100);
+      if (!threads.length) break;
+      const tabs = {}; tabs[tab] = {};
+      threads.forEach(th => { tabs[tab][th.getId()] = true; });
+      const plan = [];
+      let left = 0;
+      describeThreads(threads, tabs).forEach(m => {
+        const d = sortDecision(m);
+        if (d.skip || !d.archive) { left++; if (!d.skip) plan.push({ m: m, d: d }); return; }
+        plan.push({ m: m, d: d });
+      });
+      applySort(plan, false);
+      state.done += plan.filter(p => p.d.archive).length;
+      state.skipOffset[tab] = offset + left;   // threads left in the inbox stay ahead of the cursor
+      PROP.setProperty('BACKLOG_STATE', JSON.stringify(state));
+    }
+    if (Date.now() - started >= 4 * 60 * 1000) { finished = false; break; }
+  }
+
+  setStatus('sort_backlog', (finished ? 'done · ' : 'running · ') + state.done + ' filed so far');
+  ScriptApp.getProjectTriggers().forEach(tr => {
+    if (tr.getHandlerFunction() === 'sortBacklog') ScriptApp.deleteTrigger(tr);
+  });
+  if (!finished) {
+    ScriptApp.newTrigger('sortBacklog').timeBased().after(2 * 60 * 60 * 1000).create();
+    Logger.log('backlog: %s filed so far, continuing in 2 hours', state.done);
+  } else {
+    Logger.log('backlog finished: %s filed', state.done);
+  }
+}
+
+function runSortBacklogStop() {
+  ScriptApp.getProjectTriggers().forEach(tr => {
+    if (tr.getHandlerFunction() === 'sortBacklog') ScriptApp.deleteTrigger(tr);
+  });
+  Logger.log('backlog stopped');
+}
+
+/* put everything under one label back in the inbox, e.g. undoSortLabel('Db/Updates') */
+function undoSortLabel(name) {
+  const label = GmailApp.getUserLabelByName(name || 'Db/Updates');
+  if (!label) { Logger.log('no label %s', name); return; }
+  let n = 0, batch;
+  while ((batch = label.getThreads(n, 100)).length) {
+    GmailApp.moveThreadsToInbox(batch);
+    n += batch.length;
+    if (n > 5000) break;
+  }
+  Logger.log('%s threads moved back to the inbox from %s', n, name);
+}
+
+/*
+ * Hiring mail shouldn't wait for 7 am. Every sort run looks at the last day
+ * of mail for hiring language and pushes any new one straight away.
+ */
+function hiringWatch() {
+  const threads = GmailApp.search('newer_than:1d -in:sent -category:promotions -category:social', 0, 50);
+  if (!threads.length) return;
+  let seen = {};
+  try { seen = JSON.parse(PROP.getProperty('HIRING_SEEN') || '{}'); } catch (e) {}
+  const ctx = senderContext();
+  const all = GmailApp.getMessagesForThreads(threads);
+  threads.forEach((th, i) => {
+    if (seen[th.getId()]) return;
+    const m = describeThread(readThread(th, all[i], null, ctx), ctx);
+    if (!m.hiring || m.fromMe) return;
+    seen[th.getId()] = fmt(new Date(), 'yyyy-MM-dd');
+    pushApp('Hiring — ' + (m.fromName || 'new email'), m.subject, '/?view=today', 'hiring', 'hiring-' + m.id);
+    Logger.log('hiring push: %s', m.subject);
+  });
+  // keep the memory small: forget anything older than 30 days
+  const cutoff = fmt(addDays(new Date(), -30), 'yyyy-MM-dd');
+  Object.keys(seen).forEach(k => { if (seen[k] < cutoff) delete seen[k]; });
+  PROP.setProperty('HIRING_SEEN', JSON.stringify(seen));
+}
+
+/*
+ * Keep today's schedule in the app current between briefs: each sort run
+ * rewrites just the events in today's record (no AI, no email), so
+ * something booked at 10 am shows up by 11.
+ */
+function refreshTodayEvents() {
+  const now = new Date();
+  const h = parseInt(fmt(now, 'H'), 10);
+  if (h < 5 || h > 22) return;
+  const iso = fmt(now, 'yyyy-MM-dd');
+  const found = notion(`databases/${CFG.db.today}/query`, 'post', {
+    filter: { property: 'Name', title: { equals: iso } }, page_size: 1
+  });
+  if (!found.results.length) return;
+  const page = found.results[0];
+  let payload;
+  try { payload = JSON.parse(txt(page.properties.Payload)); } catch (e) { return; }
+  const start = new Date(now); start.setHours(0, 0, 0, 0);
+  const end = new Date(now); end.setHours(23, 59, 59, 999);
+  payload.events = getEvents(start, end).map(e => ({
+    title: e.title, start: e.start, end: e.end, allDay: e.allDay, where: e.where, calendar: e.calendar
+  }));
+  payload.acts = buildActs(getEvents(start, end));
+  payload.eventsAt = Utilities.formatDate(now, CFG.tz, "yyyy-MM-dd'T'HH:mm:ssXXX");
+  const json = JSON.stringify(payload);
+  const chunks = [];
+  for (let i = 0; i < json.length; i += 1900) chunks.push(json.slice(i, i + 1900));
+  if (chunks.length > 95) return;
+  notion('pages/' + page.id, 'patch', { properties: { Payload: { rich_text: chunks.map(c => ({ text: { content: c } })) } } });
 }
 
 /* ═══════════════════════ rot control ═══════════════════════ */
@@ -2736,8 +3372,10 @@ function rotControl() {
         { timestamp: 'created_time', created_time: { before: isoAgo(7) } }
       ]}, page_size: 40
     }).results;
+    // Dismissed, not archived: an archived page is invisible to the
+    // ThreadId dedup check, which let the same email be offered again.
     rotten.forEach(p => {
-      try { notion('pages/' + p.id, 'patch', { archived: true }); dropped++; }
+      try { notion('pages/' + p.id, 'patch', { properties: { Status: { select: { name: 'Dismissed' } } } }); dropped++; }
       catch (e) { Logger.log('could not drop: ' + e); }
     });
   } catch (e) { Logger.log('rot sweep failed: ' + e); }
@@ -2771,6 +3409,7 @@ function rotControl() {
     }).results;
     done.forEach(p => {
       if (protectedIds[p.id]) return;
+      if (txt(p.properties.ThreadId)) return;   // keeps the email-dedup record
       try { notion('pages/' + p.id, 'patch', { archived: true }); archived++; }
       catch (e) { Logger.log('could not archive: ' + e); }
     });
@@ -3297,7 +3936,9 @@ function debugLifesavingSociety() {
 
 /* ═══════════════════════ weekly review ═══════════════════════ */
 
-function weeklyReview() {
+function weeklyReview() { runSafely('weeklyReview', weeklyReviewRun); }
+
+function weeklyReviewRun() {
   const now = new Date();
 
   // unreviewed items older than a week, and completed tasks past the
@@ -3331,7 +3972,17 @@ function weeklyReview() {
   }
 
   const events = safe(() => getEvents(addDays(now, -7), now).length, 0);
-  const ahead  = safe(() => getEvents(now, addDays(now, 7)).length, 0);
+  const aheadList = safe(() => getEvents(now, addDays(now, 7)), []);
+  const ahead  = aheadList.length;
+  const certsSoon = safe(() => certWarnings(fmt(now, 'yyyy-MM-dd')), [])
+    .concat(safe(() => renewalWarnings(fmt(now, 'yyyy-MM-dd')), []))
+    .filter(c => c.days <= 30).sort((a, b) => a.days - b.days);
+  let payLine = '';
+  for (let i = 0; i <= 7 && !payLine; i++) {
+    const p = safe(() => paydayInfo(fmt(addDays(now, i), 'yyyy-MM-dd')), null);
+    if (p && p.days === 0) payLine = 'Payday ' + fmt(addDays(now, i), 'EEEE MMM d') + '.';
+  }
+  const sortedWeek = String(setText('sort_last_run', ''));
 
   const S = {
     body: 'margin:0;padding:28px 20px;background:#FCFCFB;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#2E2C27',
@@ -3360,6 +4011,14 @@ function weeklyReview() {
       ${ahead} ahead. Habits logged on ${daysWithAny} of the last 7 days${
         perfectDays ? `, all of them on ${perfectDays}` : ''}.</p>
 
+    <h2 style="${S.h2}">The week ahead</h2>
+    ${payLine ? `<p style="${S.row}">${esc(payLine)}</p>` : ''}
+    ${aheadList.filter(e => !e.allDay).slice(0, 12).map(e =>
+        `<p style="${S.row}">${esc(e.day)} &nbsp;<span style="color:#6B6A63">${esc(e.startLabel)}</span> &nbsp;${esc(e.title)}</p>`).join('')
+      || `<p style="${S.dim}">Nothing booked.</p>`}
+    ${certsSoon.map(c => `<p style="${S.row}">${esc(c.name)} <span style="color:#C6613F"> &nbsp;${
+        c.lapsed ? 'lapsed' : c.days + ' days left'}</span></p>`).join('')}
+
     <h2 style="${S.h2}">Closed</h2>
     ${closed.length ? closed.map(li).join('') : `<p style="${S.dim}">Nothing.</p>`}
 
@@ -3368,6 +4027,11 @@ function weeklyReview() {
 
     <h2 style="${S.h2}">Still open — oldest first</h2>
     ${open.length ? open.map(li).join('') : `<p style="${S.dim}">Empty list. Rare and good.</p>`}
+
+    <h2 style="${S.h2}">For your career bank</h2>
+    <p style="${S.dim}">Anything from this week worth adding to your résumé — a course, a
+      certification, a shift you led, a problem you solved? Note it in today's log.</p>
+    ${sortedWeek ? `<p style="font-size:12px;color:#8A8980;margin:28px 0 0">Inbox sorting: ${esc(sortedWeek)}</p>` : ''}
   </div></div>`;
 
   MailApp.sendEmail({
