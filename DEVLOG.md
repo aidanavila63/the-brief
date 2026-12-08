@@ -31,6 +31,12 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - App: centred layout on computers and tablets; weather heads-up on Today; Habits settings group.
 - Tests: the simulation now covers the AI path (good reply, credit error → rules brief + 3-day pause, no calls while paused) and confirms work email bodies never reach it.
 
+## 8 Dec 2026 — round 6
+- App ↔ engine bridge: the app's server calls the Apps Script web app with ENGINE_SECRET and `format=json` (never reachable from an email button) for Gmail search, invitation Accept/Decline, and adding or dismissing meetings read from email. Needs the web app redeployed.
+- App: Accept/Decline on Invitations; "Meetings in your email" section; Today's focus (star up to 3 tasks, stored in Settings → focus_tasks so every device sees it); coverage rows get copy-ready "Approved" / "I can cover" replies; Email results under Database search.
+- Engine: "Before payday" line listing renewals with a cost that fall before the next payday.
+- Repo: README, `engine/.clasp.json.example` + `.claspignore` for one-command engine pushes.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

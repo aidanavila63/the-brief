@@ -232,7 +232,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
+vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, billsBeforePayday, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
 const E = ctx.E;
 ME = E.CFG.email;
 
@@ -375,6 +375,36 @@ const before = aiCalls.length;
 run('paused AI is not called', () => E.morningBrief());
 ok(aiCalls.length === before, 'no AI call while paused');
 setSetting('ai_mode', 'off');
+
+/* 9. the app's bridge: Gmail search, RSVP, meetings */
+const J = o => JSON.parse(o.text);
+let br;
+run('bridge: search mail', () => { br = J(E.doGet({ parameter: { t: 'sim-secret-0001', format: 'json', action: 'searchmail', q: 'coverage' } })); });
+ok(br.results && br.results.length > 0 && br.results[0].link && br.results[0].subject, 'Gmail search returns threads with links: ' + (br.results || []).length);
+run('bridge: rsvp', () => { br = J(E.doGet({ parameter: { t: 'sim-secret-0001', format: 'json', action: 'rsvp', id: 'ev-Quest 2: Training Session', reply: 'accept' } })); });
+ok(br.ok && /Quest 2/.test(br.title), 'invitation accepted through the bridge');
+const PROP_DB = 'ff2aae911264439bb0481c2fbdb072d3';
+const prop = pageOf(PROP_DB, { Name: { title: [{ text: { content: 'Meet with Kate' } }] }, Status: { select: { name: 'Proposed' } },
+  Start: { date: { start: '2026-12-12T10:00:00-05:00' } }, End: { date: { start: '2026-12-12T11:00:00-05:00' } } });
+run('bridge: add meeting', () => { br = J(E.doGet({ parameter: { t: 'sim-secret-0001', format: 'json', action: 'addev', id: prop.id } })); });
+ok(br.ok && prop.properties.Status.select.name === 'Added', 'meeting added to the calendar');
+run('bridge refuses signed email links', () => { br = E.doGet({ parameter: (function () { const o = {}; new URL(E.signedLink('searchmail', 'q=x&format=json')).searchParams.forEach((v, k) => { o[k] = v; }); return o; })() }); });
+ok(br && br.html !== undefined, 'an email link cannot reach the bridge');
+
+/* 10. bills before payday */
+setSetting('payday_anchor', '');
+const anchorRow = Object.values(pages).find(p => txtOf(p.properties.Name) === 'payday_anchor');
+anchorRow.properties['Date value'] = { date: { start: '2026-12-03' } };
+anchorRow.properties['Number value'] = { number: null };
+pageOf(S, { Name: { title: [{ text: { content: 'payday_interval_days' } }] }, 'Number value': { number: 14 } });
+E.resetSettings();
+const REN = '64ceb67a58584b70a6aac52fcab8db61';
+const soon = new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10);
+pageOf(REN, { Name: { title: [{ text: { content: 'Phone' } }] }, Active: { checkbox: true }, Renews: { date: { start: soon } }, Cost: { number: 45 } });
+pageOf(REN, { Name: { title: [{ text: { content: 'Car insurance' } }] }, Active: { checkbox: true }, Renews: { date: { start: soon } }, Cost: { number: 120 } });
+let bp;
+run('bills before payday', () => { bp = E.billsBeforePayday(new Date().toISOString().slice(0, 10)); });
+ok(bp && /Before payday/.test(bp.line) && bp.total === 165, 'line lists both bills and the total: ' + (bp && bp.line));
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

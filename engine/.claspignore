@@ -1,0 +1,4 @@
+tests/**
+**/*.cjs
+**/*.md
+.clasp.json.example

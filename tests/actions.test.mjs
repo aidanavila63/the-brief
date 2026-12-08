@@ -57,7 +57,13 @@ function match(p, f) {
   if (f.date) return true;
   return true;
 }
+const engineCalls = [];
 globalThis.fetch = async (url, opt = {}) => {
+  if (url.startsWith('https://engine.example/exec')) {
+    const u = new URL(url); engineCalls.push(Object.fromEntries(u.searchParams));
+    const body = u.searchParams.get('action') === 'searchmail' ? { results: [{ subject: 'EO coverage', link: 'https://mail.google.com/x' }] } : { ok: true };
+    return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body, headers: { get: () => null } };
+  }
   const path = url.replace('https://api.notion.com/v1/', ''), method = opt.method || 'GET';
   const body = opt.body ? JSON.parse(opt.body) : {};
   let out, q;
@@ -141,6 +147,20 @@ await ACTIONS.setNote({ date: '2026-12-08', note: 'Long shift' });
 await ACTIONS.appendNote({ date: '2026-12-08', text: 'Ask Scott about the relief list' });
 const logRow = Object.values(pages).find(p => txtOf(p.properties.Name) === '2026-12-08');
 ok(/^Long shift\n.+ — Ask Scott about the relief list$/.test(txtOf(logRow.properties.Note)), 'appendNote keeps the note and adds a timed line');
+
+/* engine bridge */
+process.env.ENGINE_URL = 'https://engine.example/exec';
+process.env.ENGINE_SECRET = 'eng-secret';
+const ms = await ACTIONS.searchMail({ q: 'coverage' });
+ok(ms.results.length === 1 && engineCalls[0].t === 'eng-secret' && engineCalls[0].format === 'json', 'mail search goes to the engine with the secret, as JSON');
+await ACTIONS.rsvp({ id: 'ev1', reply: 'accept' });
+ok(engineCalls[1].action === 'rsvp' && engineCalls[1].reply === 'accept', 'RSVP sent to the engine');
+let bad = false; try { await ACTIONS.rsvp({ id: 'ev1', reply: 'maybe' }); } catch (e) { bad = true; }
+ok(bad, 'only accept or decline');
+const f = await ACTIONS.setFocus({ ids: [weekly.id, parent.id, s1.id, s2.id, 'not-an-id'] });
+ok(f.focus.length === 3, 'focus keeps three real ids');
+const boot = await ACTIONS.bootstrap({});
+ok(boot.focus.length === 3, 'bootstrap returns the focus list');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

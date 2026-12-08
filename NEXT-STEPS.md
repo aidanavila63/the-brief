@@ -19,7 +19,8 @@ Do these in order. Each step says what success looks like.
 
 5. **Optional: run `sortBacklog`** to clear old inbox mail. It works 3 minutes at a time and carries on by itself every 4 hours until done (kept small so it never crowds out the briefs). `runSortBacklogStop` stops it. `undoSortLabel('Db/Promos')` (any label) puts that mail back in the inbox and marks it Db/Kept so sorting leaves it alone.
 
-6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Only needed for the Settings "reschedule automatically" button.
+6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Needed now: Accept/Decline, adding meetings and email search in the app all go through it.
+   Success: in the app, Database → search a word from a recent email shows an **Email** card with results.
 
 7. **Open the app on your iPhone** and sign in once. It remembers you for 60 days; the passcode is no longer stored on the phone.
    Success: Today loads; Settings shows an **Engine status** card.

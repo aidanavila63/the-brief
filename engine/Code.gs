@@ -246,6 +246,7 @@ function runBrief(mode) {
   data.weather = safe(() => weatherFor(data.isoDate), null);
   data.weatherNudge = safe(() => weatherNudge(data.weather, data.events), '');
   data.payday = safe(() => paydayInfo(data.isoDate), null);
+  data.beforePay = safe(() => billsBeforePayday(data.isoDate), null);
   data.certs = safe(() => certWarnings(data.todayIso), [])
     .concat(safe(() => renewalWarnings(data.todayIso), []))
     .sort((a, b) => a.days - b.days);
@@ -503,6 +504,7 @@ function saveToday(result, data) {
     briefUrl: data.briefUrl || '',
     weather: data.weather || null,
     weatherNudge: data.weatherNudge || '',
+    beforePay: data.beforePay || null,
     payday: data.payday || null,
     acts: result.acts || [],
     events: (data.events || []).map(e => ({
@@ -1458,6 +1460,8 @@ function doGet(e) {
       + '<p class="m">Buttons in a brief work for ' + LINK_DAYS + ' days. Open The Brief app, or use a newer brief.</p>');
   }
   if (!how) return page('<p class="m">That link isn\'t valid. Buttons from briefs sent before December 2026 no longer work \u2014 use a newer brief or the app.</p>');
+  // the app's server (with the secret) can ask for these, answered as JSON
+  if (how === 'secret' && p.format === 'json') return bridge(p);
   // the raw secret is only for server-to-server calls, never for email buttons
   if (how === 'secret' && ['setuptriggers', 'loc'].indexOf(p.action) === -1) {
     return page('<p class="m">That link isn\'t valid here.</p>');
@@ -1612,6 +1616,56 @@ function doGet(e) {
     <h1>The Brief</h1>
     ${rows || '<p class="m">No active habits.</p>'}
     <p class="m">${flash ? esc(flash) + ' ' : ''}Tap any line to change it.</p>`);
+}
+
+/*
+ * What the app can ask the engine to do, through its own server (which
+ * holds ENGINE_SECRET): search Gmail, answer an invitation, add or dismiss
+ * a meeting read from an email. Nothing here is reachable from an email.
+ */
+function bridge(p) {
+  const json = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+  try {
+    if (p.action === 'searchmail') return json({ results: searchMail(p.q) });
+    if (p.action === 'rsvp') {
+      const ev = CalendarApp.getEventById(String(p.id || ''));
+      if (!ev) return json({ error: 'That invitation is no longer on your calendar.' });
+      ev.setMyStatus(p.reply === 'accept' ? CalendarApp.GuestStatus.YES : CalendarApp.GuestStatus.NO);
+      return json({ ok: true, title: ev.getTitle() });
+    }
+    if (p.action === 'addev' || p.action === 'dropev') {
+      const r = proposalRows(null).filter(x => bare(x.id) === bare(p.id))[0];
+      if (!r) return json({ error: 'That meeting is gone.' });
+      if (p.action === 'addev') {
+        if (r.status === 'Added' && r.eventId) return json({ ok: true, already: true });
+        const ev = CalendarApp.getDefaultCalendar().createEvent(r.name, new Date(r.start), new Date(r.end),
+          { description: 'Added from an email by The Brief.\n' + (r.thread || '') });
+        notion('pages/' + r.id, 'patch', { properties: {
+          Status: { select: { name: 'Added' } }, EventId: { rich_text: [{ text: { content: ev.getId() } }] } } });
+        return json({ ok: true, title: r.name });
+      }
+      notion('pages/' + r.id, 'patch', { properties: { Status: { select: { name: 'Dismissed' } } } });
+      return json({ ok: true });
+    }
+    return json({ error: 'unknown action' });
+  } catch (err) {
+    return json({ error: String(err.message || err).slice(0, 200) });
+  }
+}
+
+/* Gmail search for the app: newest 15 threads, subject, sender, a line, and a link */
+function searchMail(q) {
+  const query = String(q || '').trim().slice(0, 200);
+  if (query.length < 2) return [];
+  const ctx = senderContext();
+  const threads = GmailApp.search(query, 0, 15);
+  if (!threads.length) return [];
+  const all = GmailApp.getMessagesForThreads(threads);
+  return threads.map((th, i) => {
+    const m = describeThread(readThread(th, all[i], null, ctx), ctx);
+    return { id: m.id, subject: m.subject || '(no subject)', from: m.fromName || m.fromAddr, date: m.date,
+             line: m.gist || '', link: threadLink(m.id), unread: !!th.isUnread() };
+  });
 }
 
 function doPost(e) {
@@ -2343,6 +2397,7 @@ function renderHtml(r, data) {
     const bits = [];
     if (data.weather && data.weather.line) bits.push(esc(data.weather.line));
     if (data.payday && data.payday.line) bits.push(esc(data.payday.line));
+    if (data.beforePay && data.beforePay.line) bits.push(esc(data.beforePay.line));
     if (!bits.length) return '';
     if (data.weatherNudge) bits.push('<strong style="color:#C6613F">' + esc(data.weatherNudge) + '</strong>');
     return `<p style="font-size:13px;line-height:1.6;color:#6B6A63;margin:0 0 22px">
@@ -2996,6 +3051,30 @@ function paydayInfo(onIso) {
   if (until === 1) return { line: 'Payday tomorrow.', days: 1 };
   if (until <= 3) return { line: 'Payday in ' + until + ' days.', days: until };
   return null;                                    // too far off to mention
+}
+
+/* days until the next payday on or after a date, or null without the settings */
+function daysToPayday(onIso) {
+  const anchor = setDate('payday_anchor', ''), step = setNum('payday_interval_days', 14);
+  if (!anchor || !step) return null;
+  const a = new Date(anchor + 'T12:00:00'), t = new Date(onIso + 'T12:00:00');
+  const n = Math.ceil(Math.round((t - a) / 86400000) / step);
+  const next = new Date(a.getTime() + n * step * 86400000);
+  return { days: Math.round((next - t) / 86400000), date: fmt(next, 'MMM d') };
+}
+
+/* Renewals with a cost that fall before the next payday, as one line */
+function billsBeforePayday(onIso) {
+  const pay = daysToPayday(onIso);
+  if (!pay) return null;
+  const due = renewalWarnings(onIso).filter(r => !r.lapsed && r.days <= pay.days && r.cost);
+  if (!due.length) return null;
+  const total = due.reduce((a, r) => a + Number(r.cost || 0), 0);
+  return {
+    line: 'Before payday (' + pay.date + '): ' + due.map(r => r.name + ' $' + Number(r.cost).toFixed(0)).join(', ')
+      + (due.length > 1 ? ' — $' + total.toFixed(0) : ''),
+    total: total, items: due.map(r => ({ name: r.name, cost: r.cost, days: r.days }))
+  };
 }
 
 /* ═══════════════════ certifications ═══════════════════ */

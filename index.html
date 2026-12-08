@@ -527,6 +527,7 @@ const TODAY_SECTIONS = [
 {key:'certs', label:'Expiring certifications'},
 {key:'mustKnow', label:'Must know'},
 {key:'invites', label:'Invitations'},
+{key:'proposals', label:'Meetings in your email'},
 {key:'remember', label:'Worth remembering'},
 {key:'coverage', label:'Coverage'},
 {key:'projects', label:'Projects'},
@@ -994,6 +995,51 @@ n ? navigator.setAppBadge(n).catch(function(){}) : navigator.clearAppBadge().cat
 }catch(e){}
 }
 
+/* the reply templates on coverage rows: copied, ready to paste into the email */
+function copyReply(e){
+const text = e.currentTarget.dataset.val;
+const done = function(){ toast('Copied \u2014 open the email and paste'); };
+if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function(){ fallbackCopy(text, done); });
+else fallbackCopy(text, done);
+}
+
+/* invitations and meetings go through the engine, which can reach your calendar */
+function answerInvite(n, reply){
+const P = (DAY && DAY.payload) || {}, list = P.invites || [], v = list[n]; if(!v) return;
+P.invites = list.filter(function(x){ return x !== v; }); render();
+api('rsvp', {id:v.id, reply:reply}).then(function(){ toast((reply==='accept'?'Accepted':'Declined') + ': ' + v.title); })
+.catch(function(e){ P.invites = (P.invites||[]).concat([v]); render(); oops(e.message); });
+}
+function answerMeeting(n, add){
+const P = (DAY && DAY.payload) || {}, list = P.proposals || [], q = list[n]; if(!q) return;
+P.proposals = list.filter(function(x){ return x !== q; }); render();
+api(add ? 'addMeeting' : 'dropMeeting', {id:q.id}).then(function(){ toast(add ? 'Added to your calendar: ' + q.name : 'Won\'t be offered again'); })
+.catch(function(e){ P.proposals = (P.proposals||[]).concat([q]); render(); oops(e.message); });
+}
+
+/* Today's focus: up to three tasks, starred from the Tasks list */
+function isFocus(id){ return ((D && D.focus) || []).indexOf(id) >= 0; }
+function toggleFocus(id){
+let f = ((D && D.focus) || []).slice();
+if(f.indexOf(id) >= 0) f = f.filter(function(x){ return x !== id; });
+else { if(f.length >= 3){ toast('Three at a time \u2014 un-star one first'); return; } f.push(id); }
+const before = D.focus;
+D.focus = f; render();
+api('setFocus', {ids:f}).catch(function(e){ D.focus = before; render(); oops(e.message); });
+}
+function focusCard(){
+const ids = (D && D.focus) || [];
+const tasks = ids.map(function(id){ return (D.open||[]).filter(function(t){ return t.id===id; })[0]; }).filter(Boolean);
+if(!tasks.length) return '';
+return '<div class="card tier-warm">' + labelIco("Today's focus", 'flame')
++ '<div style="height:8px"></div>'
++ tasks.map(function(t){ return '<div class="row" data-swipe="task" data-id="'+esc(t.id)+'">'
++ `<button class="box" onclick="completeTask('${t.id}')" aria-label="Complete"></button>`
++ '<span class="txt">'+esc(t.name)+(t.due?'<span class="sub">due '+esc(t.due)+'</span>':'')+'</span>'
++ `<button class="x" onclick="toggleFocus('${t.id}')" aria-label="Remove from focus">&#9733;</button></div>`; }).join('')
++ '</div>';
+}
+
 /* Seen clears it, Tomorrow hides it a day, Mute files that sender away from now on */
 function attnAct(listKey, n, what){
 const P = (DAY && DAY.payload) || {};
@@ -1257,14 +1303,16 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + '</div>';
 }
 
-const WHATS_NEW = {id:'2026-12-r2', items:[
+const WHATS_NEW = {id:'2026-12-r6', items:[
 'Free brief: built by rules, no AI credit needed. AI is optional in Settings.',
 'Inbox sorting now runs every hour. Settings \u2192 Email sorting.',
 'Must know: Seen, Tomorrow and Mute sender. Swipe right for Seen, left for Tomorrow.',
 'Tasks: swipe right to complete, left to bin, with Undo.',
 'Forward any email to aidanavila63+brief@gmail.com to make it a task.',
 'Works offline: taps are saved and sent when you\'re back online. Pull down to refresh.',
-'Light theme, or match your phone: Settings \u2192 Appearance.'
+'Light theme, or match your phone: Settings \u2192 Appearance.',
+'Accept or decline invitations, and add meetings found in email, right on Today.',
+'Star up to three tasks for Today\'s focus. Search your Gmail from Database.'
 ]};
 function whatsNewCard(){
 try{ if(localStorage.getItem('seen:whatsnew')===WHATS_NEW.id) return ''; }catch(e){ return ''; }
@@ -1376,13 +1424,31 @@ const coverage = (P.coverage||[]).length
 return '<div class="row"><span class="txt" style="font-size:15px">'
 + esc(c.site||'site not named')
 + '<span class="pill '+(c.settled?'':'warm')+'">'+(c.settled?'settled':'open')+'</span>'
-+ '<span class="sub">'+esc(c.line||c.title||'')+'</span></span></div>'; }).join(''), '', 'shield')
++ '<span class="sub">'+esc(c.line||c.title||'')+'</span>'
++ (c.settled ? '' : '<div class="acts-mini">'
++ '<button data-val="Approved \u2014 thanks for arranging the coverage." onclick="copyReply(event)">Copy &ldquo;Approved&rdquo;</button>'
++ '<button data-val="I can cover this shift." onclick="copyReply(event)">Copy &ldquo;I can cover&rdquo;</button>'
++ (c.link ? '<button data-link="'+safeUrl(c.link)+'" onclick="window.open(this.dataset.link,\'_blank\')">Open email</button>' : '')
++ '</div>')
++ '</span>' + copyBtn(c.link) + '</div>'; }).join(''), '', 'shield')
 : '';
 const invites = (P.invites||[]).length
-? sect('Invitations', 'Answer from the brief email', (P.invites||[]).map(function(v){
+? sect('Invitations', 'Waiting for your answer', (P.invites||[]).map(function(v, n){
 return '<div class="row"><span class="txt" style="font-size:15px">'+esc(v.title)
-+ '<span class="sub">'+esc(v.when)+(v.where?' &middot; '+esc(v.where):'')+'</span></span></div>';
++ '<span class="sub">'+esc(v.when)+(v.where?' &middot; '+esc(v.where):'')+'</span>'
++ '<div class="acts-mini"><button onclick="answerInvite('+n+',\'accept\')">Accept</button>'
++ '<button onclick="answerInvite('+n+',\'decline\')">Decline</button></div></span></div>';
 }).join(''), '', 'mail')
+: '';
+const proposals = (P.proposals||[]).length
+? sect('Meetings in your email', 'Not on your calendar yet', (P.proposals||[]).map(function(q, n){
+const when = q.start ? new Date(q.start).toLocaleString([], {weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : '';
+return '<div class="row"><span class="txt" style="font-size:15px">'
++ (q.thread ? '<a href="'+safeUrl(q.thread)+'" target="_blank">'+esc(q.name)+'</a>' : esc(q.name))
++ '<span class="sub">'+esc(when)+' &middot; read from the email</span>'
++ '<div class="acts-mini"><button onclick="answerMeeting('+n+',true)">Add to calendar</button>'
++ '<button onclick="answerMeeting('+n+',false)">Not a meeting</button></div></span></div>';
+}).join(''), '', 'clock')
 : '';
 const staleNote = DAY.stale ? '<div class="stale">Assessment from '+esc(DAY.day)+' &mdash; the next lands at '+esc(clock((D.prefs||{}).morning||'07:00'))+'</div>' : '';
 
@@ -1390,6 +1456,7 @@ const sections = {
 certs: certs,
 mustKnow: sect('Must know', null, itemRows(P.mustKnow, 'link', 'mustKnow'), (P.mustKnow||[]).length ? 'tier-warm' : '', 'alert'),
 invites: invites,
+proposals: proposals,
 remember: sect('Worth remembering', null, itemRows(P.remember, 'link', 'remember'), '', 'bell'),
 coverage: coverage,
 projects: sect('Projects', null, (P.projects||[]).map(function(x){
@@ -1424,7 +1491,7 @@ const order = secPrefs.order.filter(function(k){ return sections.hasOwnProperty(
 const orderedHtml = order.filter(function(k){ return secPrefs.hidden.indexOf(k)<0; })
   .map(function(k){ return sections[k]; }).join('');
 
-return whatsNewCard() + head + nextCard + duo + focus + needsAttentionCard(P, D) + pair + review + staleNote + orderedHtml;
+return whatsNewCard() + head + nextCard + focusCard() + duo + focus + needsAttentionCard(P, D) + pair + review + staleNote + orderedHtml;
 }
 
 /* task pills: top level so their onclick handlers can find them */
@@ -1523,6 +1590,7 @@ const subChip = (!isSub && t.progress) ? progressBar(t.progress) : '';
 return '<div class="row'+(isSub?' subtask':'')+'" data-swipe="task" data-id="'+esc(t.id)+'">'
 + `<button class="box" onclick="completeTask('${t.id}')"></button>`
 + '<span class="txt">'+esc(t.name)+subChip+(!isSub?priorityPill(t):'')+(!isSub?statusPill(t):'')+(sub?'<span class="sub">'+repeatIco+sub+'</span>':(repeatIco?'<span class="sub">'+repeatIco+'repeats '+esc(t.repeat).toLowerCase()+'</span>':''))+'</span>'
++ (isSub ? '' : `<button class="addsub" onclick="toggleFocus('${t.id}')" aria-label="Today's focus" style="${isFocus(t.id)?'color:var(--accent)':''}">${isFocus(t.id)?'&#9733;':'&#9734;'}</button>`)
 + (isSub ? '' : `<button class="addsub" onclick="toggleSubtaskInput('${t.id}')" aria-label="Add subtask">+</button>`)
 + `<button class="x" onclick="binTask('${t.id}')" aria-label="Bin task">&times;</button></div>`
 + (!isSub && SUBTASK_FOR===t.id ? subtaskInput(t.id) : '')
@@ -1753,6 +1821,27 @@ const r = await api('search', {q: SQ, category: SCAT});
 SR = r.results || [];
 }catch(e){ SR = null; $('#sres').innerHTML = '<div class="empty">'+esc(e.message)+'</div>'; return; }
 $('#sres').innerHTML = searchResults();
+runMailSearch(SQ);
+}
+
+let MR = null, MQ = '';
+async function runMailSearch(q){
+if(!q || q.length < 2){ MR = null; return; }
+if(MQ === q && MR) return;
+MQ = q; MR = 'loading';
+if(TAB==='db') $('#main').innerHTML = viewDatabase();
+try{ MR = (await api('searchMail', {q:q})).results || []; }
+catch(e){ MR = {error:e.message}; }
+if(TAB==='db' && MQ === q){ const el = $('#mres'); if(el) el.innerHTML = mailResults(); else $('#main').innerHTML = viewDatabase(); }
+}
+function mailResults(){
+if(!MR || MR==='loading') return '<div class="spin">Searching email&hellip;</div>';
+if(MR.error) return '<div class="empty">'+esc(MR.error)+'</div>';
+if(!MR.length) return '<div class="empty">No email matches &ldquo;'+esc(MQ)+'&rdquo;.</div>';
+return MR.map(function(m){ return '<div class="row"><span class="txt" style="font-size:15px">'
++ '<a href="'+safeUrl(m.link)+'" target="_blank">'+(m.unread?'<b>':'')+esc(m.subject)+(m.unread?'</b>':'')+'</a>'
++ '<span class="sub">'+esc(m.from)+' &middot; '+esc(m.date)+(m.line?' &middot; '+esc(m.line):'')+'</span></span>'
++ copyBtn(m.link) + '</div>'; }).join('');
 }
 
 function searchResults(){
@@ -2012,6 +2101,8 @@ return '<div class="searchbar"><input id="sq" placeholder="Search everything" '
 + (SR ? '<div class="card">' + labelIco('Results','eye') + '<div style="height:6px"></div>'
 + '<div id="sres">'+searchResults()+'</div></div>'
 : '<div id="sres"></div>')
++ (SQ.length >= 2 ? '<div class="card">' + labelIco('Email', 'mail', 'Your Gmail, newest first')
++ '<div style="height:6px"></div><div id="mres">' + mailResults() + '</div></div>' : '<div id="mres"></div>')
 + '<div class="card">' + labelIco('Reference', 'book', 'Add material in Notion — photos, PDFs, notes — then find it here')
 + '<div style="height:10px"></div>'
 + '<input id="rn" placeholder="What is it?">'

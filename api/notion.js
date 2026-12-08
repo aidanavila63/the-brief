@@ -43,7 +43,7 @@ const DEFAULT_SETTINGS = {
 };
 
 /* rows the engine writes; shown as status, never as editable settings */
-const STATUS_ROWS = ['engine_last_run', 'engine_last_error', 'sort_last_run', 'sort_backlog', 'ai_spend_month', 'backup_last_run'];
+const STATUS_ROWS = ['engine_last_run', 'engine_last_error', 'sort_last_run', 'sort_backlog', 'ai_spend_month', 'backup_last_run', 'focus_tasks'];
 const SCHEDULE_SETTING_NAMES = ['brief_morning_time', 'brief_evening_time', 'weekly_review_time', 'sort_every_hours'];
 
 const firstImageUrl = p => {
@@ -134,6 +134,27 @@ async function trackAppSpend(cost) {
     await upsertSetting('ai_spend_month', { value: monthKey, number: total });
     return total;
   } catch (e) { return null; }
+}
+
+/*
+ * Ask the Apps Script engine to do something only it can (Gmail, Calendar).
+ * Needs ENGINE_URL and ENGINE_SECRET in Vercel, which are already set for
+ * rescheduling; the engine answers these as JSON.
+ */
+async function engineCall(params) {
+  if (!process.env.ENGINE_URL || !process.env.ENGINE_SECRET) {
+    throw new Error('The engine is not connected — add ENGINE_URL and ENGINE_SECRET in Vercel (run showEngineConnection in Apps Script)');
+  }
+  const qs = new URLSearchParams(Object.assign({}, params, { t: process.env.ENGINE_SECRET, format: 'json' }));
+  const sep = process.env.ENGINE_URL.includes('?') ? '&' : '?';
+  const r = await fetch(process.env.ENGINE_URL + sep + qs.toString(), { redirect: 'follow' });
+  const text = await r.text();
+  let j;
+  try { j = JSON.parse(text); } catch (e) {
+    throw new Error('The engine answered with a page, not data — redeploy the Apps Script web app (Deploy → Manage deployments → New version)');
+  }
+  if (j.error) throw new Error(j.error);
+  return j;
 }
 
 /* add or remove one entry in a comma-separated setting */
@@ -250,6 +271,7 @@ const ACTIONS = {
         engine: val('engine_last_run'), error: val('engine_last_error'),
         sort: val('sort_last_run'), backlog: val('sort_backlog')
       },
+      focus: String(val('focus_tasks') || '').split(',').map(x => x.trim()).filter(Boolean),
       serverTime: new Date().toISOString()
     };
   },
@@ -299,6 +321,37 @@ const ACTIONS = {
       payday: (P.payday && P.payday.line) || '',
       headline: t.headline || ''
     };
+  },
+
+  /* ---------- things only the engine can do ---------- */
+
+  async searchMail({ q }) {
+    const query = String(q || '').trim();
+    if (query.length < 2) return { results: [] };
+    if (spendLimited('mail-search', 200)) throw new Error('That is a lot of searches today — try again tomorrow');
+    return engineCall({ action: 'searchmail', q: query.slice(0, 200) });
+  },
+
+  async rsvp({ id, reply }) {
+    if (!id || !['accept', 'decline'].includes(reply)) throw new Error('needs an invitation and accept or decline');
+    return engineCall({ action: 'rsvp', id: String(id), reply });
+  },
+
+  async addMeeting({ id }) {
+    if (!id) throw new Error('needs a meeting');
+    return engineCall({ action: 'addev', id: String(id) });
+  },
+
+  async dropMeeting({ id }) {
+    if (!id) throw new Error('needs a meeting');
+    return engineCall({ action: 'dropev', id: String(id) });
+  },
+
+  /* Today's focus: up to three tasks, kept in Settings so every device sees them */
+  async setFocus({ ids }) {
+    const list = (Array.isArray(ids) ? ids : []).map(String).filter(x => /^[0-9a-f-]{32,36}$/i.test(x)).slice(0, 3);
+    await upsertSetting('focus_tasks', { value: list.join(',') });
+    return { focus: list };
   },
 
   /* ---------- attention: Seen, Snooze, Mute, Always show ---------- */
