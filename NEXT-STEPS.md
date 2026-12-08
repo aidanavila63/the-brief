@@ -3,7 +3,7 @@
 Do these in order. Each step says what success looks like.
 
 1. **Push the code.** In Git Bash, in your `the-brief` folder:
-   `git am ~/Downloads/the-brief-round-1.patch` then `git push`.
+   `git am ~/Downloads/the-brief-update.patch` then `git push`.
    Success: Vercel shows a new deployment going Ready within about a minute.
 
 2. **Paste the engine.** Open the Apps Script project → `Code.gs` → select all → paste all of `engine/Code.gs` from the zip → Save.
