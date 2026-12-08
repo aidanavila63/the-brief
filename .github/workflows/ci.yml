@@ -17,8 +17,12 @@ jobs:
         run: node engine/tests/rules.test.cjs
       - name: Signed email buttons, quiet evenings, AI cap
         run: node engine/tests/links.test.cjs
+      - name: Whole engine against a fake Gmail, Calendar and Notion
+        run: node engine/tests/sim.test.cjs
       - name: Server checks
-        run: node tests/api.test.mjs
+        run: |
+          node tests/api.test.mjs
+          node tests/actions.test.mjs
       - name: Syntax
         run: |
           for f in api/*.js sw.js; do node --check "$f"; done

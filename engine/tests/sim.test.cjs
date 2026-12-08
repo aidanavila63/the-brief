@@ -1,0 +1,330 @@
+// node engine/tests/sim.test.cjs
+// Runs the whole engine — morning and evening briefs, sorting, capture,
+// the weekly review, email buttons, the backlog cleaner — against a fake
+// Gmail, Calendar, Drive and Notion built from the 59 real inbox fixtures.
+// Every Notion write is checked against the real column names, because
+// Notion rejects a whole request when one property doesn't exist.
+// The owner's address is read from the engine's own CFG, not written here.
+const fs = require('fs'), vm = require('vm'), path = require('path'), crypto = require('crypto');
+const FIX = require('./inbox-fixtures.cjs');
+
+let pass = 0, fail = 0;
+const ok = (c, n) => { if (c) pass++; else { fail++; console.log('FAIL', n); } };
+
+/* ---------- real Notion columns (fetched 8 Dec 2026) ---------- */
+const SCHEMA = {
+  e90568360c41485ca061af857a70d99b: ['Done at', 'Due', 'Link', 'MsgCount', 'Name', 'Parent task', 'Priority', 'Project', 'Project link', 'Repeat', 'Source', 'Status', 'Subtasks', 'ThreadId'],
+  '357ea813ea2046959e0ab824ec564482': ['Cleared at', 'Deadline', 'From', 'Gist', 'MsgCount', 'Name', 'Snoozed until', 'Status', 'Thread', 'ThreadId', 'Tier', 'Why'],
+  '65a7f29ecc53480eb8277fd935b755b0': ['Day', 'Habits done', 'Name', 'Note'],
+  c82bdcc406554a0eb6e85c2b64e30817: ['Day', 'Headline', 'Mode', 'Name', 'Payload', 'Written at'],
+  ccce8886191f44b2b85f5a4ebe6b33a3: ['About', 'Date value', 'Name', 'Number value', 'Value']
+};
+const SELECTS = {
+  e90568360c41485ca061af857a70d99b: { Status: ['Open', 'Waiting', 'Blocked', 'Done', 'Needs review', 'Dismissed'], Source: ['Manual', 'Email', 'Slack', 'Shortcut'] },
+  '357ea813ea2046959e0ab824ec564482': { Status: ['Open', 'Acknowledged', 'Replied', 'Expired'], Tier: ['Must know', 'Remember', 'Waiting on', 'Good to see'] }
+};
+
+/* ---------- fake Notion ---------- */
+const pages = {};
+let nextId = 1;
+const bareId = s => String(s || '').replace(/-/g, '');
+function pageOf(db, props) {
+  const id = 'p' + (nextId++) + '-0000-0000-0000-000000000000';
+  const p = { id, object: 'page', parent: { database_id: db }, created_time: new Date(Date.now() - 86400000).toISOString(),
+    last_edited_time: new Date().toISOString(), properties: {}, url: 'https://notion.so/' + id };
+  setProps(p, props || {});
+  pages[id] = p;
+  return p;
+}
+function toRead(v) {
+  if (!v || typeof v !== 'object') return v;
+  if (v.title) return { title: v.title.map(t => ({ plain_text: (t.text || {}).content || '' })) };
+  if (v.rich_text) return { rich_text: v.rich_text.map(t => ({ plain_text: (t.text || {}).content || '' })) };
+  return v;
+}
+function setProps(p, props) {
+  const db = bareId(p.parent.database_id);
+  Object.keys(props).forEach(k => {
+    if (props[k] === undefined) return;
+    if (SCHEMA[db] && SCHEMA[db].indexOf(k) === -1) {
+      fail++; console.log('FAIL Notion would reject: no column "' + k + '" in ' + db);
+    }
+    const sel = (SELECTS[db] || {})[k];
+    if (sel && props[k] && props[k].select && props[k].select.name && sel.indexOf(props[k].select.name) === -1) {
+      console.log('  note: new option "' + props[k].select.name + '" for ' + k + ' (Notion adds it)');
+    }
+    p.properties[k] = toRead(props[k]);
+  });
+}
+const txtOf = v => ((v && (v.title || v.rich_text)) || []).map(t => t.plain_text).join('');
+function matches(p, f) {
+  if (!f) return true;
+  if (f.and) return f.and.every(x => matches(p, x));
+  if (f.or) return f.or.some(x => matches(p, x));
+  if (f.timestamp) return true;
+  const v = p.properties[f.property];
+  if (f.title) return f.title.equals !== undefined ? txtOf(v) === f.title.equals : true;
+  if (f.rich_text) return f.rich_text.equals !== undefined ? txtOf(v) === f.rich_text.equals : true;
+  if (f.select) {
+    const n = ((v || {}).select || {}).name;
+    if (f.select.equals !== undefined) return n === f.select.equals;
+    if (f.select.does_not_equal !== undefined) return n !== f.select.does_not_equal;
+    return true;
+  }
+  if (f.checkbox) return !!(v || {}).checkbox === f.checkbox.equals;
+  if (f.date) return f.date.equals !== undefined ? ((v || {}).date || {}).start === f.date.equals : true;
+  return true;
+}
+function notionFetch(url, opt) {
+  const pathPart = url.match(/api\.notion\.com\/v1\/(.*)$/)[1], method = (opt.method || 'get').toLowerCase();
+  const body = opt.payload ? JSON.parse(opt.payload) : {};
+  let out, q;
+  if ((q = pathPart.match(/^databases\/([^/]+)\/query$/))) {
+    const db = bareId(q[1]);
+    const rows = Object.values(pages).filter(p => bareId(p.parent.database_id) === db && !p.archived && matches(p, body.filter));
+    out = { results: rows.slice(0, body.page_size || 100), has_more: false };
+  } else if (pathPart === 'pages' && method === 'post') {
+    out = pageOf(body.parent.database_id, body.properties);
+  } else if ((q = pathPart.match(/^pages\/([^/]+)$/))) {
+    const p = pages[q[1]];
+    if (!p) return { code: 404, text: '{"message":"not found"}' };
+    if (method === 'patch') {
+      if (body.archived !== undefined) p.archived = body.archived;
+      if (body.properties) setProps(p, body.properties);
+    }
+    out = p;
+  } else {
+    out = { results: [], has_more: false };
+  }
+  return { code: 200, text: JSON.stringify(out) };
+}
+
+/* ---------- fake Gmail from the fixtures ---------- */
+let ME = '';   // set from the engine's CFG once it's loaded
+const TABS = { P: 'primary', U: 'updates', S: 'social', R: 'promotions', F: 'forums' };
+const labels = {};
+const archived = {};
+function makeLabel(name) {
+  if (!labels[name]) labels[name] = { name, threads: {},
+    getName: () => name,
+    addToThreads: list => list.forEach(t => { labels[name].threads[t.getId()] = t; }),
+    addToThread: t => { labels[name].threads[t.getId()] = t; },
+    removeFromThreads: list => list.forEach(t => { delete labels[name].threads[t.getId()]; }),
+    getThreads: (a, b) => Object.values(labels[name].threads).slice(a || 0, (a || 0) + (b || 500)) };
+  return labels[name];
+}
+const now = Date.now();
+const threads = FIX.map((f, i) => {
+  const id = (0x18f00000000 + i).toString(16);
+  const msg = {
+    getFrom: () => f.from, getTo: () => f.to || '', getCc: () => f.cc || '',
+    getDate: () => new Date(now - (i % 5) * 3600 * 1000), getPlainBody: () => f.body || '',
+    getSubject: () => f.subject, getId: () => 'm' + id,
+    getHeader: h => (h === 'List-Unsubscribe' && /R|S|U/.test(f.tab) && !/toronto\.ca|firefighters/.test(f.from) ? '<https://unsub.example/' + i + '>' : '')
+  };
+  const t = { f, id, msg, tab: TABS[f.tab] || 'primary',
+    getId: () => id, getFirstMessageSubject: () => f.subject, isUnread: () => true,
+    getMessages: () => [msg], getLastMessageDate: () => msg.getDate(),
+    addLabel: l => { l.threads[id] = t; }, moveToArchive: () => { archived[id] = true; } };
+  return t;
+});
+const capMsg = { getFrom: () => 'Me <' + ME + '>', getTo: () => ME.replace('@', '+brief@'), getCc: () => '',
+  getDate: () => new Date(), getPlainBody: () => 'Renew the parking pass list', getSubject: () => 'Fwd: Parking pass renewals', getId: () => 'mcap', getHeader: () => '' };
+const capThread = { id: 'cap1', tab: 'primary', capture: true, f: { subject: 'Fwd: Parking pass renewals', from: '' }, msg: capMsg,
+  getId: () => 'cap1', getFirstMessageSubject: () => 'Fwd: Parking pass renewals', isUnread: () => true,
+  getMessages: () => [capMsg], addLabel: l => { l.threads.cap1 = capThread; }, moveToArchive: () => { archived.cap1 = true; } };
+const ALL = threads.concat([capThread]);
+const GmailApp = {
+  search: (q, a, b) => {
+    if (/\+brief@/.test(q)) return labels['Db/Captured'] && labels['Db/Captured'].threads.cap1 ? [] : [capThread];
+    if (/in:sent/.test(q)) return [];
+    if (/is:starred|rfc822msgid/.test(q)) return [];
+    let list = threads.slice();
+    const lab = q.match(/(^|\s)label:([^\s"]+)/);
+    if (lab && !/OR label/.test(q)) list = list.filter(t => labels[lab[2]] && labels[lab[2]].threads[t.id]);
+    const cat = q.match(/(^|\s)category:(\w+)/);
+    if (cat && !/\(category:/.test(q)) list = list.filter(t => t.tab === cat[2]);
+    if (/-category:promotions/.test(q)) list = list.filter(t => t.tab !== 'promotions');
+    if (/-category:social/.test(q)) list = list.filter(t => t.tab !== 'social');
+    if (/in:inbox/.test(q) && !/OR label/.test(q)) list = list.filter(t => !archived[t.id]);
+    return list.slice(a || 0, (a || 0) + (b || 500));
+  },
+  getMessagesForThreads: list => list.map(t => t.getMessages()),
+  getThreadById: id => ALL.find(t => t.id === id) || null,
+  getUserLabelByName: n => labels[n] || null,
+  createLabel: makeLabel,
+  moveThreadsToArchive: list => list.forEach(t => { archived[t.getId()] = true; }),
+  moveThreadsToInbox: list => list.forEach(t => { delete archived[t.getId()]; })
+};
+
+/* ---------- fake Calendar ---------- */
+const day0 = new Date(); day0.setHours(0, 0, 0, 0);
+const at = (d, h, m) => new Date(day0.getTime() + d * 86400000 + (h * 60 + (m || 0)) * 60000);
+function ev(title, s, e, allDay, status) {
+  return { getTitle: () => title, getStartTime: () => s, getEndTime: () => e, isAllDayEvent: () => !!allDay,
+    getLocation: () => 'EO', getGuestList: () => [], isOwnedByMe: () => true, getId: () => 'ev-' + title,
+    getMyStatus: () => status || 'OWNER', getCreators: () => ['organiser'], setMyStatus: () => {}, deleteEvent: () => {} };
+}
+const EVENTS = [
+  ev('Meeting at Theo', at(0, 9, 50), at(0, 11, 50)),
+  ev('POD', at(1, 0), at(2, 0), true),
+  ev('Declined thing', at(0, 13), at(0, 14), false, 'NO'),
+  ev('Overnight shift', at(0, 22), at(1, 6)),
+  ev('Quest 2: Training Session', at(3, 12, 45), at(3, 14, 45), false, 'INVITED')
+];
+const CalendarApp = {
+  GuestStatus: { NO: 'NO', YES: 'YES', INVITED: 'INVITED', OWNER: 'OWNER', MAYBE: 'MAYBE' },
+  getAllCalendars: () => [{ getName: () => 'Main', getId: () => 'primary',
+    getEvents: (a, b) => EVENTS.filter(e => e.getStartTime() < b && e.getEndTime() > a) }],
+  getEventById: id => EVENTS.find(e => e.getId() === id) || null,
+  getDefaultCalendar: () => ({ createEvent: (t, s, e) => ev(t, s, e) })
+};
+
+/* ---------- everything else ---------- */
+const props = { WEB_SECRET: 'sim-secret-0001', WEB_APP_URL: 'https://script.example/exec',
+  PUSH_WEBHOOK: 'https://app.example/api/push?action=send&k=pass1234' };
+const mails = [], pushes = [], drive = [];
+const pad = n => String(n).padStart(2, '0');
+const ctx = {
+  console, BigInt, Date, Math, JSON, Object, Array, String, Number, RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+  Logger: { log: () => {} },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] || null,
+    setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
+  Utilities: {
+    computeHmacSha256Signature: (v, k) => Array.from(crypto.createHmac('sha256', k).update(v).digest()).map(b => b > 127 ? b - 256 : b),
+    getUuid: () => crypto.randomUUID(),
+    formatDate: (d, tz, p) => {
+      const t = new Date(d.toLocaleString('en-US', { timeZone: 'America/Toronto' }));
+      const M = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+      const D = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+      return p.replace(/yyyy|MMMM|MMM|MM|dd|EEEE|EEE|HH|H|mm|ss|h|a|d|XXX|'T'/g, x => ({
+        yyyy: t.getFullYear(), MMMM: M[t.getMonth()], MMM: M[t.getMonth()].slice(0, 3), MM: pad(t.getMonth() + 1),
+        dd: pad(t.getDate()), d: t.getDate(), EEEE: D[t.getDay()], EEE: D[t.getDay()].slice(0, 3),
+        HH: pad(t.getHours()), H: t.getHours(), mm: pad(t.getMinutes()), ss: pad(t.getSeconds()),
+        h: (t.getHours() % 12) || 12, a: t.getHours() < 12 ? 'AM' : 'PM', XXX: '-05:00', "'T'": 'T' })[x]);
+    }
+  },
+  UrlFetchApp: { fetch: (url, opt) => {
+    opt = opt || {};
+    let r;
+    if (/api\.notion\.com/.test(url)) r = notionFetch(url, opt);
+    else if (/api\/push/.test(url)) { pushes.push({ url, headers: opt.headers, body: JSON.parse(opt.payload) }); r = { code: 200, text: '{"sent":1}' }; }
+    else if (/open-meteo/.test(url)) r = { code: 200, text: JSON.stringify({ daily: { temperature_2m_max: [2], temperature_2m_min: [-4], precipitation_sum: [0], weather_code: [3] }, hourly: { time: [], precipitation_probability: [] } }) };
+    else r = { code: 200, text: '' };
+    return { getResponseCode: () => r.code, getContentText: () => r.text };
+  } },
+  CalendarApp, GmailApp,
+  MailApp: { sendEmail: o => mails.push(o) },
+  DriveApp: (function () {
+    const files = [];
+    const folder = { createFile: (n, c) => { const f = { n, c, d: new Date(), getDateCreated: () => f.d, setTrashed: () => { f.trashed = true; } }; files.push(f); drive.push(f); return f; },
+      getFiles: () => { let i = 0; const live = files.filter(f => !f.trashed); return { hasNext: () => i < live.length, next: () => live[i++] }; } };
+    let made = false;
+    return { getFoldersByName: () => ({ hasNext: () => made, next: () => folder }), createFolder: () => { made = true; return folder; } };
+  })(),
+  ScriptApp: { getProjectTriggers: () => [], deleteTrigger: () => {}, getService: () => ({ getUrl: () => 'https://script.example/exec' }),
+    WeekDay: { SUNDAY: 'SUNDAY' },
+    newTrigger: () => { const b = { timeBased: () => b, everyHours: () => b, atHour: () => b, nearMinute: () => b, everyDays: () => b, onWeekDay: () => b, after: () => b, everyMinutes: () => b, create: () => ({}) }; return b; } },
+  HtmlService: { createHtmlOutput: h => ({ html: h, addMetaTag() { return this; }, setTitle() { return this; } }) },
+  ContentService: { createTextOutput: t => ({ text: t, setMimeType() { return this; } }), MimeType: { JSON: 'json', TEXT: 'text' } }
+};
+vm.createContext(ctx);
+const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
+vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink };', ctx);
+const E = ctx.E;
+ME = E.CFG.email;
+
+/* seed Notion: settings, a habit, a task */
+const S = 'ccce8886191f44b2b85f5a4ebe6b33a3';
+[['sort_mode', 'on'], ['ai_mode', 'off'], ['primary_site', 'Etobicoke Olympium'], ['quiet_evening', 'short']].forEach(([k, v]) =>
+  pageOf(S, { Name: { title: [{ text: { content: k } }] }, Value: { rich_text: [{ text: { content: v } }] } }));
+pageOf('509ae70085b34dd59ed9f837ae81dfd5', { Name: { title: [{ text: { content: 'Water' } }] }, Active: { checkbox: true } });
+pageOf('e90568360c41485ca061af857a70d99b', { Name: { title: [{ text: { content: 'Submit Winter 2027 availability' } }] }, Status: { select: { name: 'Open' } } });
+
+const run = (name, fn) => { try { fn(); ok(true, name); } catch (e) { fail++; console.log('FAIL ' + name + ' threw: ' + String(e.stack || e).split('\n').slice(0, 3).join(' | ')); } };
+const rowsIn = db => Object.values(pages).filter(p => bareId(p.parent.database_id) === db);
+
+/* 1. morning brief */
+run('morning brief runs', () => E.morningBrief());
+const m1 = mails[mails.length - 1] || {};
+const body1 = m1.htmlBody || '';
+ok(/^Today · /.test(m1.subject || ''), 'morning email sent: ' + m1.subject);
+ok(/Built by rules/.test(body1), 'footer says the free brief built it');
+ok(!/duolingo|Starbucks|Petro/i.test(body1.split('Good to see')[0]), 'no bulk mail above Good to see');
+ok(/Etobicoke Olympium/.test(body1), 'coverage names EO');
+ok(!/Declined thing/.test(body1), 'declined invite left out');
+ok(!/[?&]t=sim-secret/.test(body1), 'no raw secret in the email');
+ok(/action=ack[^"]*&s=/.test(body1), 'Seen buttons are signed');
+const p1 = pushes[pushes.length - 1] || {};
+ok(p1.headers && p1.headers['x-passcode'] === 'pass1234' && !/k=/.test(p1.url), 'push sends the passcode as a header');
+ok(p1.body && p1.body.kind === 'brief' && typeof p1.body.badge === 'number', 'push is a brief with a badge count');
+const todayRows = rowsIn('c82bdcc406554a0eb6e85c2b64e30817');
+ok(todayRows.length === 1, 'today record saved');
+let payload = {};
+try { payload = JSON.parse(txtOf(todayRows[0].properties.Payload)); } catch (e) {}
+ok(Array.isArray(payload.mustKnow) && payload.mustKnow.length > 0, 'payload has must-know items: ' + (payload.mustKnow || []).length);
+ok((payload.mustKnow || []).every(i => i.id || i.threadId), 'every must-know item has an id');
+ok((payload.events || []).some(e => /Overnight/.test(e.title)), 'overnight event kept');
+const attn = rowsIn('357ea813ea2046959e0ab824ec564482');
+ok(attn.length > 0, 'attention rows filed: ' + attn.length);
+ok(!attn.some(p => /duolingo|nextdoor|paypal/i.test(txtOf(p.properties.From) + txtOf(p.properties.Name))), 'no bulk mail filed as attention');
+const st = Object.values(pages).filter(p => txtOf(p.properties.Name) === 'engine_last_run');
+ok(st.length === 1 && /morning · rules/.test(txtOf(st[0].properties.Value)), 'engine_last_run written');
+
+/* 2. evening brief */
+run('evening brief runs', () => E.eveningBrief());
+ok(/^Tomorrow · /.test((mails[mails.length - 1] || {}).subject || ''), 'evening email sent');
+
+/* 3. sorting + capture */
+run('sortInbox runs', () => E.sortInbox());
+ok(labels['Db/Captured'] && labels['Db/Captured'].threads.cap1, 'forwarded email captured and labelled');
+const capTask = Object.values(pages).find(p => txtOf(p.properties.Name) === 'Parking pass renewals');
+ok(!!capTask && capTask.properties.Status.select.name === 'Open', 'forwarded email became an Open task without "Fwd:"');
+ok(labels['Db/Streaks'] && Object.keys(labels['Db/Streaks'].threads).length >= 2, 'Duolingo filed under Db/Streaks');
+ok(labels['Db/Work'] && Object.keys(labels['Db/Work'].threads).length >= 5, 'work mail labelled Db/Work');
+ok(labels['Db/Work'] && Object.keys(labels['Db/Work'].threads).every(id => !archived[id]), 'work mail kept in the inbox');
+const fwb = threads.find(t => /firefighterswithoutborders/.test(t.f.from));
+ok(!archived[fwb.id] && !Object.values(labels).some(l => l.threads[fwb.id]), 'VIP mail never touched');
+run('second sort runs', () => E.sortInbox());
+ok(Object.values(pages).filter(p => txtOf(p.properties.Name) === 'Parking pass renewals').length === 1, 'capture is not repeated');
+
+/* 4. email buttons */
+const ackId = attn[0].id;
+const params = {}; new URL(E.signedLink('ack', 'id=' + ackId)).searchParams.forEach((v, k) => { params[k] = v; });
+let page;
+run('signed Seen button works', () => { page = E.doGet({ parameter: params }); });
+ok(page && /Seen/.test(page.html) && pages[ackId].properties.Status.select.name === 'Acknowledged', 'Seen marked the item Acknowledged');
+run('old-style secret link handled', () => { page = E.doGet({ parameter: { t: 'sim-secret-0001', action: 'ack', id: ackId } }); });
+ok(page && /isn't valid/.test(page.html), 'the raw secret no longer clears items');
+run('tampered link handled', () => { page = E.doGet({ parameter: Object.assign({}, params, { x: '20200101' }) }); });
+ok(page && /isn't valid/.test(page.html), 'tampered expiry refused');
+run('setuptriggers with the secret', () => { page = E.doGet({ parameter: { t: 'sim-secret-0001', action: 'setuptriggers' } }); });
+ok(page && page.text === 'ok', 'server reschedule call answered ok');
+const water = Object.values(pages).find(p => txtOf(p.properties.Name) === 'Water');
+const hp = {}; new URL(E.actionLink({ date: '2026-12-08', habit: water.id })).searchParams.forEach((v, k) => { hp[k] = v; });
+run('habit button works', () => { page = E.doGet({ parameter: hp }); });
+ok(page && /Logged/.test(page.html), 'habit logged from a signed link');
+
+/* 5. weekly review + backup */
+run('weekly review runs', () => E.weeklyReview());
+const wk = mails[mails.length - 1] || {};
+ok(/^Week ending/.test(wk.subject || ''), 'weekly email sent');
+ok(/Loudest senders/.test(wk.htmlBody || '') && /unsub\.example/.test(wk.htmlBody || ''), 'weekly lists loud senders with unsubscribe links');
+ok(/Backup saved/.test(wk.htmlBody || '') && drive.length === 1, 'backup written to Drive');
+let backup = {};
+try { backup = JSON.parse(drive[0].c); } catch (e) {}
+ok(backup.tables && backup.tables.tasks && backup.tables.tasks.length >= 2, 'backup holds the tasks');
+ok(backup.tables && backup.tables.ref !== undefined, 'backup includes Reference');
+
+/* 6. other entry points */
+run('setUpTriggers runs', () => E.setUpTriggers());
+run('previewSort runs', () => E.previewSort());
+run('sortBacklog runs', () => E.sortBacklog());
+run('undoSortLabel runs', () => E.undoSortLabel('Db/Streaks'));
+ok(labels['Db/Streaks'] && Object.keys(labels['Db/Streaks'].threads).length === 0, 'undo emptied the label');
+ok(labels['Db/Kept'] && Object.keys(labels['Db/Kept'].threads).length >= 2, 'undone mail marked Db/Kept');
+run('sort after undo', () => E.sortInbox());
+ok(Object.keys(labels['Db/Streaks'].threads).length === 0, 'sorting leaves undone mail alone');
+
+console.log(pass + ' passed, ' + fail + ' failed');
+process.exit(fail ? 1 : 0);

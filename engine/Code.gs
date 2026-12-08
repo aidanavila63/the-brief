@@ -43,7 +43,8 @@ const CFG = {
     projects:  'c01697fbe5784814b1e5f59f75a0c951',
     renewals:  '64ceb67a58584b70a6aac52fcab8db61',
     today:     'c82bdcc406554a0eb6e85c2b64e30817',
-    info:      '81dd4d3f7a9847a1bdddc6d0d5650f77'
+    info:      '81dd4d3f7a9847a1bdddc6d0d5650f77',
+    ref:       '705df48ddb7a4b5d8b6a87f2c80ad86f'
   }
 };
 
@@ -204,7 +205,7 @@ function runBrief(mode) {
       id: m.id, subject: m.subject, from: m.from, fromName: m.fromName, fromAddr: m.fromAddr, link: m.link,
       snippet: m.snippet, gist: m.gist, date: m.date, tier: c.tier, why: c.why,
       hiring: !!c.hiring, coverage: !!c.coverage, settled: !!c.settled, site: c.site || '',
-      count: m.count || 1, work: !!m.work, vip: !!m.vip, direct: !!m.direct
+      count: m.count || 1, dateMs: m.dateMs || 0, work: !!m.work, vip: !!m.vip, direct: !!m.direct
     };
   });
   data.classified = classified;
@@ -796,6 +797,7 @@ function describeThread(raw, ctx) {
     fromName: fromName,
     to: raw.to || '',
     date: raw.date || '',
+    dateMs: raw.dateMs || 0,
     unread: !!raw.unread,
     count: raw.count || 1,
     tab: tab,
@@ -2587,7 +2589,8 @@ function attentionRowForThread(threadId) {
     return {
       id: p.id,
       status: ((p.properties.Status || {}).select || {}).name || '',
-      msgCount: (p.properties.MsgCount || {}).number || 0
+      msgCount: (p.properties.MsgCount || {}).number || 0,
+      clearedAt: ((p.properties['Cleared at'] || {}).date || {}).start || ''
     };
   } catch (e) { Logger.log('attention lookup failed: ' + e); return null; }
 }
@@ -2680,7 +2683,11 @@ function syncAttention(classified, noiseIds) {
 
     if (existing.status === 'Open') return;   // already sitting there
 
-    if ((c.count || 1) > existing.msgCount) {
+    // Seen in the app can't count messages, so it stamps the time instead:
+    // only a message newer than that brings the item back
+    const clearedMs = existing.clearedAt ? new Date(existing.clearedAt).getTime() : 0;
+    const newer = !clearedMs || !c.dateMs || c.dateMs > clearedMs;
+    if ((c.count || 1) > existing.msgCount && newer) {
       try {
         notion('pages/' + existing.id, 'patch', { properties: props });
         Logger.log('attention reopened (%s -> %s messages): %s', existing.msgCount, c.count, c.subject);
@@ -3140,7 +3147,7 @@ function waitingOn(todayIso) {
  *   previewSort   — logs what a run would do, changes nothing
  *   sortInbox     — the hourly job
  *   sortBacklog   — files the old inbox in batches, continuing by itself
- *                   every 2 hours until done (runSortBacklogStop to cancel)
+ *                   every 4 hours until done (runSortBacklogStop to cancel)
  *   undoSortLabel — moves one label's threads back to the inbox
  */
 
@@ -3236,11 +3243,15 @@ function sortThreads(threads, scope, preview) {
   const tabs = tabSets(scope, 500);
   const starred = {};
   try { GmailApp.search(scope + ' is:starred', 0, 200).forEach(t => { starred[t.getId()] = true; }); } catch (e) {}
+  // threads put back with undoSortLabel stay where you put them
+  const keptByYou = {};
+  try { GmailApp.search(scope + ' label:Db/Kept', 0, 500).forEach(t => { keptByYou[t.getId()] = true; }); } catch (e) {}
   const plan = [], tally = {}, skipped = {};
   let kept = 0;
   for (let i = 0; i < threads.length; i += 50) {
     describeThreads(threads.slice(i, i + 50), tabs).forEach(m => {
       m.starred = !!starred[m.id];
+      if (keptByYou[m.id]) { skipped['kept by you'] = (skipped['kept by you'] || 0) + 1; return; }
       const d = sortDecision(m);
       if (d.skip) { skipped[d.skip] = (skipped[d.skip] || 0) + 1; return; }
       plan.push({ m: m, d: d });
@@ -3424,11 +3435,19 @@ function lastSortSummary() {
 
 /*
  * The old inbox, filed in batches. Only the four bulk tabs are touched;
- * Primary is left exactly as it is. Each run takes at most ~4 minutes and
- * then schedules itself 2 hours later, which keeps the whole thing inside
+ * Primary is left exactly as it is. Each run takes at most 3 minutes and
+ * then schedules itself 4 hours later, which keeps the whole thing inside
  * Apps Script's daily time allowance. Progress is in the log and in
  * Settings → sort_backlog.
  */
+/*
+ * Apps Script on a personal account gets about 90 minutes of trigger time a
+ * day. The hourly sort and the briefs use roughly 30 of it, so the backlog
+ * cleaner takes 3 minutes every 4 hours (18 a day) and can never starve the
+ * briefs.
+ */
+const BACKLOG_MS = 3 * 60 * 1000;
+
 function sortBacklog() {
   const started = Date.now();
   const tabsOrder = ['promotions', 'social', 'forums', 'updates'];
@@ -3440,8 +3459,8 @@ function sortBacklog() {
 
   for (let t = 0; t < tabsOrder.length; t++) {
     const tab = tabsOrder[t];
-    while (Date.now() - started < 4 * 60 * 1000) {
-      const scope = 'in:inbox category:' + tab + ' older_than:2d';
+    while (Date.now() - started < BACKLOG_MS) {
+      const scope = 'in:inbox category:' + tab + ' older_than:2d -label:Db/Kept';
       const offset = state.skipOffset[tab] || 0;
       const threads = GmailApp.search(scope, offset, 100);
       if (!threads.length) break;
@@ -3459,7 +3478,7 @@ function sortBacklog() {
       state.skipOffset[tab] = offset + left;   // threads left in the inbox stay ahead of the cursor
       PROP.setProperty('BACKLOG_STATE', JSON.stringify(state));
     }
-    if (Date.now() - started >= 4 * 60 * 1000) { finished = false; break; }
+    if (Date.now() - started >= BACKLOG_MS) { finished = false; break; }
   }
 
   setStatus('sort_backlog', (finished ? 'done · ' : 'running · ') + state.done + ' filed so far');
@@ -3467,8 +3486,8 @@ function sortBacklog() {
     if (tr.getHandlerFunction() === 'sortBacklog') ScriptApp.deleteTrigger(tr);
   });
   if (!finished) {
-    ScriptApp.newTrigger('sortBacklog').timeBased().after(2 * 60 * 60 * 1000).create();
-    Logger.log('backlog: %s filed so far, continuing in 2 hours', state.done);
+    ScriptApp.newTrigger('sortBacklog').timeBased().after(4 * 60 * 60 * 1000).create();
+    Logger.log('backlog: %s filed so far, continuing in 4 hours', state.done);
   } else {
     Logger.log('backlog finished: %s filed', state.done);
   }
@@ -3481,17 +3500,24 @@ function runSortBacklogStop() {
   Logger.log('backlog stopped');
 }
 
-/* put everything under one label back in the inbox, e.g. undoSortLabel('Db/Updates') */
+/*
+ * Puts a label's mail back in the inbox and marks it Db/Kept, which sorting
+ * never touches again — otherwise the next hourly sort would file it right
+ * back. Also add the sender to "Always show mail from" if the rule was wrong.
+ */
 function undoSortLabel(name) {
   const label = GmailApp.getUserLabelByName(name || 'Db/Updates');
   if (!label) { Logger.log('no label %s', name); return; }
+  const kept = labelFor('Db/Kept');
   let n = 0, batch;
-  while ((batch = label.getThreads(n, 100)).length) {
+  while ((batch = label.getThreads(0, 100)).length) {
+    kept.addToThreads(batch);
+    label.removeFromThreads(batch);
     GmailApp.moveThreadsToInbox(batch);
     n += batch.length;
     if (n > 5000) break;
   }
-  Logger.log('%s threads moved back to the inbox from %s', n, name);
+  Logger.log('%s threads moved back to the inbox from %s and marked Db/Kept', n, name);
 }
 
 /*

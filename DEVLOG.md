@@ -16,6 +16,11 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - **App:** offline taps queue and send later; swipe right/left on tasks (complete/bin) and Must-know (Seen/Tomorrow); pull to refresh with an "updated" time; icon badge; "Finish them" for open subtasks; What's new card; AI spend and last backup on Engine status; fixed the priority/status pills, which never worked (their handlers were nested inside viewTasks).
 - Tests: `node engine/tests/links.test.cjs` (signed links, quiet day, AI cap).
 
+## 8 Dec 2026 — round 3 (bug hunt)
+- New tests: `engine/tests/sim.test.cjs` runs both briefs, sorting, capture, email buttons, the weekly review, backlog and undo against a fake Gmail/Calendar/Drive/Notion built from the 59 real threads, and fails if any Notion write names a column that doesn't exist; `tests/actions.test.mjs` does the same for the server's actions.
+- Fixed: the weekly backup skipped Reference; `undoSortLabel` put mail back but the next hourly sort re-filed it (now marked Db/Kept and left alone); the backlog cleaner could use ~48 of Apps Script's ~90 daily minutes (now 3 min every 4 h); an item marked Seen in the app could reopen on the next brief because the app can't count messages (now Seen stores the time and only a newer message reopens it).
+- Checked and fine: every column the code writes exists in Notion; Vercel has APP_PASSCODE, NOTION_TOKEN, SENSITIVE_PASSCODE, ENGINE_URL, ENGINE_SECRET; both app addresses are production aliases with no protection; the page loads nothing from other sites except Open-Meteo (matches the security policy).
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

@@ -303,7 +303,7 @@ const ACTIONS = {
     const row = await attentionRow({ id, threadId });
     if (!row) return { ok: true, missing: true };
     await notion('pages/' + row.id, 'PATCH', { properties: {
-      Status: { select: { name: 'Acknowledged' } }, 'Cleared at': { date: { start: torontoDate() } }
+      Status: { select: { name: 'Acknowledged' } }, 'Cleared at': { date: { start: new Date().toISOString() } }
     }});
     return { ok: true };
   },

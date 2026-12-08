@@ -17,7 +17,7 @@ Do these in order. Each step says what success looks like.
 4. **Run `previewSort`** once.
    Success: the log lists what *would* be filed — check nothing important is headed for Db/Promos or Db/Updates. If something is, add the sender to **Settings → People → Always show mail from** in the app.
 
-5. **Optional: run `sortBacklog`** to clear old inbox mail. It works for 4 minutes at a time and keeps going by itself every 2 hours until done. `runSortBacklogStop` stops it. `undoSortLabel('Db/Promos')` (any label) puts a label's mail back in the inbox.
+5. **Optional: run `sortBacklog`** to clear old inbox mail. It works 3 minutes at a time and carries on by itself every 4 hours until done (kept small so it never crowds out the briefs). `runSortBacklogStop` stops it. `undoSortLabel('Db/Promos')` (any label) puts that mail back in the inbox and marks it Db/Kept so sorting leaves it alone.
 
 6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Only needed for the Settings "reschedule automatically" button.
 
