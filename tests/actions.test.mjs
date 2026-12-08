@@ -136,5 +136,11 @@ ok(conf.settings.find(s => s.name === 'brief_morning_time').value === '07:00', '
 ok(conf.settings.some(s => s.name === 'quiet_evening') && conf.settings.some(s => s.name === 'ai_budget_month'), 'new settings created');
 ok(!conf.settings.some(s => s.name === 'engine_last_run') && conf.status.some(s => s.name === 'engine_last_run'), 'engine rows shown as status only');
 
+/* dictated note lines add to the day, never replace it */
+await ACTIONS.setNote({ date: '2026-12-08', note: 'Long shift' });
+await ACTIONS.appendNote({ date: '2026-12-08', text: 'Ask Scott about the relief list' });
+const logRow = Object.values(pages).find(p => txtOf(p.properties.Name) === '2026-12-08');
+ok(/^Long shift\n.+ — Ask Scott about the relief list$/.test(txtOf(logRow.properties.Note)), 'appendNote keeps the note and adds a timed line');
+
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

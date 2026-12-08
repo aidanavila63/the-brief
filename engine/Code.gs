@@ -244,6 +244,7 @@ function runBrief(mode) {
 
   // small facts with outsized value
   data.weather = safe(() => weatherFor(data.isoDate), null);
+  data.weatherNudge = safe(() => weatherNudge(data.weather, data.events), '');
   data.payday = safe(() => paydayInfo(data.isoDate), null);
   data.certs = safe(() => certWarnings(data.todayIso), [])
     .concat(safe(() => renewalWarnings(data.todayIso), []))
@@ -501,6 +502,7 @@ function saveToday(result, data) {
     plain: !!result.plain,
     briefUrl: data.briefUrl || '',
     weather: data.weather || null,
+    weatherNudge: data.weatherNudge || '',
     payday: data.payday || null,
     acts: result.acts || [],
     events: (data.events || []).map(e => ({
@@ -2342,6 +2344,7 @@ function renderHtml(r, data) {
     if (data.weather && data.weather.line) bits.push(esc(data.weather.line));
     if (data.payday && data.payday.line) bits.push(esc(data.payday.line));
     if (!bits.length) return '';
+    if (data.weatherNudge) bits.push('<strong style="color:#C6613F">' + esc(data.weatherNudge) + '</strong>');
     return `<p style="font-size:13px;line-height:1.6;color:#6B6A63;margin:0 0 22px">
               ${bits.join(' &nbsp;&middot;&nbsp; ')}</p>`;
   })();
@@ -3278,6 +3281,7 @@ function sortThreads(threads, scope, preview) {
 function sortInbox() {
   return runSafely('sortInbox', () => {
     safe(captureForwarded, null);
+    safe(habitNudge, null);
     const mode = sortMode();
     if (mode === 'off') {
       Logger.log('sort_mode is off');
@@ -3501,6 +3505,44 @@ function monthlyWrapUpRun() {
   </div></div>`;
   MailApp.sendEmail({ to: CFG.email, subject: 'Wrap-up — ' + headline, htmlBody: html, name: 'The Brief' });
   Logger.log('monthly wrap-up sent for %s', label);
+}
+
+/*
+ * Rain, snow or cold on a day with something outdoors (football, a
+ * call-out, a run…) gets one plain line in the brief. Words are in
+ * Settings → outdoor_words.
+ */
+function weatherNudge(w, events) {
+  if (!w) return '';
+  const words = String(setText('outdoor_words', 'football, practice, game, call-out, callout, FWB, outdoor, run, hike, field, BBQ'))
+    .split(',').map(x => x.trim()).filter(Boolean).map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (!words.length) return '';
+  const re = new RegExp('\\b(' + words.join('|') + ')', 'i');
+  const outdoor = (events || []).filter(e => re.test(e.title + ' ' + (e.where || '')));
+  if (!outdoor.length) return '';
+  const what = outdoor[0].title + (outdoor[0].allDay ? '' : ' at ' + (outdoor[0].startLabel || outdoor[0].start));
+  if (w.rain >= 1 || w.window) return 'Rain ' + (w.window || 'likely') + ' — ' + what + '.';
+  if (/snow/i.test(w.line || '')) return 'Snow — ' + what + '.';
+  if (w.lo <= -10) return 'Down to ' + w.lo + '\u00B0 — ' + what + '. Dress warm.';
+  if (w.hi >= 30) return 'Up to ' + w.hi + '\u00B0 — ' + what + '. Bring water.';
+  return '';
+}
+
+/*
+ * One evening nudge if no habit is logged yet today (Settings →
+ * habit_nudge = on, habit_nudge_time, default 21:00). Off by default.
+ */
+function habitNudge() {
+  if (!/^(on|yes|true)$/i.test(String(setText('habit_nudge', 'off')))) return;
+  const at = parseHM(setText('habit_nudge_time', '21:00'), 21, 0);
+  const now = new Date(), h = parseInt(fmt(now, 'H'), 10), today = fmt(now, 'yyyy-MM-dd');
+  if (h < at.hour || h > 22 || PROP.getProperty('HABIT_NUDGE_DAY') === today) return;
+  const habits = getActiveHabits();
+  if (!habits.length) return;
+  const done = habitsDoneOn(today);
+  PROP.setProperty('HABIT_NUDGE_DAY', today);
+  if (done.length) return;
+  pushApp('Nothing logged today', habits.map(x => x.name).slice(0, 4).join(' · '), '/?view=log', 'nudge', 'habits-' + today);
 }
 
 function previewSort() {

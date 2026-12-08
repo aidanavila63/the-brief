@@ -36,7 +36,10 @@ const DEFAULT_SETTINGS = {
   app_url:             { value: 'https://the-database-aidan-avila.vercel.app', about: 'Where the brief email links to' },
   ai_budget_month:     { number: 5, about: 'Most the AI may spend in a month, in dollars — at the cap the rules brief takes over' },
   quiet_evening:       { value: 'short', about: 'When nothing needs you tomorrow: short email, skip it, or full' },
-  ai_work_text:        { value: 'no', about: 'When AI is on: no = City of Toronto email goes as subject and sender only' }
+  ai_work_text:        { value: 'no', about: 'When AI is on: no = City of Toronto email goes as subject and sender only' },
+  outdoor_words:       { value: 'football, practice, game, call-out, callout, FWB, outdoor, run, hike, field, BBQ', about: 'Calendar words that mean outdoors — rain or cold on those days gets a line in the brief' },
+  habit_nudge:         { value: 'off', about: 'on = one push in the evening if no habit is logged yet' },
+  habit_nudge_time:    { value: '21:00', about: 'When the habit nudge comes' }
 };
 
 /* rows the engine writes; shown as status, never as editable settings */
@@ -884,6 +887,17 @@ const ACTIONS = {
     await notion('pages/' + row.id, 'PATCH', {
       properties: { Note: { rich_text: [{ text: { content: String(note || '').slice(0, 1900) } }] } }
     });
+    return { ok: true };
+  },
+
+  /* for a dictation Shortcut: adds a line to the day's note, with the time */
+  async appendNote({ text, date }) {
+    const line = String(text || '').trim();
+    if (!line) throw new Error('nothing to add');
+    const row = await findOrCreateLogRow(date || torontoDate());
+    const time = new Date().toLocaleTimeString('en-CA', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
+    const note = [txt(row.properties.Note).trim(), time + ' — ' + line].filter(Boolean).join('\n').slice(-1900);
+    await notion('pages/' + row.id, 'PATCH', { properties: { Note: { rich_text: [{ text: { content: note } }] } } });
     return { ok: true };
   },
 

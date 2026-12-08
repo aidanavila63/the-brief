@@ -24,7 +24,7 @@ Do these in order. Each step says what success looks like.
 7. **Open the app on your iPhone** and sign in once. It remembers you for 60 days; the passcode is no longer stored on the phone.
    Success: Today loads; Settings shows an **Engine status** card.
 
-8. **Shortcuts** (optional): POST to `https://<your app>/api/notion` with header `x-passcode: <your passcode>` and JSON like `{"action":"logHabitByName","name":"water"}`, `{"action":"addTask","name":"…","source":"Shortcut"}`, `{"action":"syncReminders","reminders":[{"title":"…","due":"2026-12-20"}]}` or `{"action":"summary"}` for a widget.
+8. **Shortcuts** (optional): POST to `https://<your app>/api/notion` with header `x-passcode: <your passcode>` and JSON like `{"action":"logHabitByName","name":"water"}`, `{"action":"addTask","name":"…","source":"Shortcut"}`, `{"action":"syncReminders","reminders":[{"title":"…","due":"2026-12-20"}]}`, `{"action":"appendNote","text":"…"}` (dictate a line into today's note) or `{"action":"summary"}` for a widget.
 
    **Forward to Brief** needs no setup: forward any email to aidanavila63+brief@gmail.com and it becomes a task within the hour.
 

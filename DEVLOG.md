@@ -25,6 +25,12 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - Engine: weekly merge of duplicate Daily Log rows (habits combined, notes joined, extras archived); monthly wrap-up email on the 1st (tasks closed, what needed you, habit and note days, emails filed, the month ahead, career-bank prompt); with AI on, City of Toronto email goes as subject and sender only unless `ai_work_text` = yes; a stopped backlog stays stopped after setUpTriggers.
 - App: light theme (Dark / Light / Match phone in Appearance); text no smaller than 11–12 px; remove/add/pin/reorder buttons get ~40 px tap areas; aria-labels on icon-only buttons.
 
+## 8 Dec 2026 — round 5
+- Engine: weather heads-up when rain, snow or deep cold lands on a day with an outdoor event (`outdoor_words`); optional evening habit nudge push (`habit_nudge`, off by default).
+- Server: `appendNote` for a dictation Shortcut (adds a timed line, never replaces).
+- App: centred layout on computers and tablets; weather heads-up on Today; Habits settings group.
+- Tests: the simulation now covers the AI path (good reply, credit error → rules brief + 3-day pause, no calls while paused) and confirms work email bodies never reach it.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

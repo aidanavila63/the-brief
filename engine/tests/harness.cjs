@@ -31,6 +31,6 @@ module.exports = function load(settings) {
   };
   vm.createContext(ctx);
   const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-  vm.runInContext(code + '\n;this.__x = { describeThread, senderContext, tierOf, isNoise, sortDecision, triage, gistOf, siteIn, buildPlainBrief, threadLink, scoreThread, COVERAGE_RE, actionLink, signedLink, linkStatus, isQuietDay, aiOverBudget, captureAddress };', ctx);
+  vm.runInContext(code + '\n;this.__x = { describeThread, senderContext, tierOf, isNoise, sortDecision, triage, gistOf, siteIn, buildPlainBrief, threadLink, scoreThread, COVERAGE_RE, actionLink, signedLink, linkStatus, isQuietDay, aiOverBudget, captureAddress, weatherNudge };', ctx);
   return ctx.__x;
 };

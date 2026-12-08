@@ -31,5 +31,12 @@ ok(E.aiOverBudget() === false, 'no spend this month is under the default cap');
 const capped = load({ ai_budget_month: '0' });
 ok(capped.aiOverBudget() === true, 'a cap of 0 blocks the AI');
 
+const W = load({ outdoor_words: 'football, call-out' });
+const evs = [{ title: 'Bishop Allen football practice', start: '17:00', startLabel: '5pm' }];
+ok(/^Rain from 4pm to 7pm — Bishop Allen football practice at 5pm\.$/.test(W.weatherNudge({ rain: 3, window: 'from 4pm to 7pm', lo: 2, hi: 6, line: '' }, evs)), 'rain on a football day gets a line');
+ok(W.weatherNudge({ rain: 0, window: '', lo: -14, hi: -6, line: '-14 to -6°, dry' }, evs).indexOf('Dress warm') > 0, 'deep cold gets a line');
+ok(W.weatherNudge({ rain: 3, window: 'all day', lo: 2, hi: 6, line: '' }, [{ title: 'Meeting at Theo', start: '09:50' }]) === '', 'indoor days get nothing');
+ok(W.weatherNudge({ rain: 0, window: '', lo: 2, hi: 8, line: 'dry' }, evs) === '', 'fine weather gets nothing');
+
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

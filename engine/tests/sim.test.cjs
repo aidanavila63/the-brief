@@ -183,7 +183,8 @@ const CalendarApp = {
 /* ---------- everything else ---------- */
 const props = { WEB_SECRET: 'sim-secret-0001', WEB_APP_URL: 'https://script.example/exec',
   PUSH_WEBHOOK: 'https://app.example/api/push?action=send&k=pass1234' };
-const mails = [], pushes = [], drive = [];
+const mails = [], pushes = [], drive = [], aiCalls = [];
+let AI_REPLY = () => ({ code: 500, text: '' });
 const pad = n => String(n).padStart(2, '0');
 const ctx = {
   console, BigInt, Date, Math, JSON, Object, Array, String, Number, RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
@@ -210,6 +211,7 @@ const ctx = {
     if (/api\.notion\.com/.test(url)) r = notionFetch(url, opt);
     else if (/api\/push/.test(url)) { pushes.push({ url, headers: opt.headers, body: JSON.parse(opt.payload) }); r = { code: 200, text: '{"sent":1}' }; }
     else if (/open-meteo/.test(url)) r = { code: 200, text: JSON.stringify({ daily: { temperature_2m_max: [2], temperature_2m_min: [-4], precipitation_sum: [0], weather_code: [3] }, hourly: { time: [], precipitation_probability: [] } }) };
+    else if (/anthropic/.test(url)) { aiCalls.push(JSON.parse(opt.payload)); r = AI_REPLY(); }
     else r = { code: 200, text: '' };
     return { getResponseCode: () => r.code, getContentText: () => r.text };
   } },
@@ -230,7 +232,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel };', ctx);
+vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
 const E = ctx.E;
 ME = E.CFG.email;
 
@@ -343,6 +345,36 @@ const compact = E.compactForModel({ mode: 'morning', classified: [
   { id: 'a', subject: 'Relief list', work: true, snippet: 'staff names and numbers' },
   { id: 'b', subject: 'Lane ropes', work: false, snippet: 'could you look at the ropes' }] });
 ok(compact.emails[0].text === '' && compact.emails[1].text !== '', 'work email bodies never go to the AI by default');
+
+/* 8. AI on: a good reply, then a credit error */
+const setSetting = (k, v) => {
+  const row = Object.values(pages).find(p => txtOf(p.properties.Name) === k);
+  if (row) row.properties.Value = { rich_text: [{ plain_text: v }] };
+  else pageOf(S, { Name: { title: [{ text: { content: k } }] }, Value: { rich_text: [{ text: { content: v } }] } });
+  E.resetSettings();
+};
+setSetting('ai_mode', 'auto');
+props.ANTHROPIC_KEY = 'test-key';
+const firstWork = (threads.find(t => /toronto\.ca/.test(t.f.from)) || {}).id;
+AI_REPLY = () => ({ code: 200, text: JSON.stringify({ stop_reason: 'end_turn', usage: { input_tokens: 4000, output_tokens: 600 },
+  content: [{ type: 'text', text: JSON.stringify({ headline: '2 needing you.', mustKnow: [{ threadId: firstWork, title: 'Relief list', line: 'from Francesca' }],
+    remember: [], goodToSee: [], coverage: [], extractedTasks: [{ threadId: firstWork, name: 'Send Winter availability', source: 'email' }] }) }] }) });
+run('AI brief runs', () => E.morningBrief());
+const aiMail = mails[mails.length - 1] || {};
+ok(aiCalls.length === 1, 'one AI call made');
+ok(aiCalls[0] && !/Hello staff, please submit/.test(JSON.stringify(aiCalls[0])), 'work email body not sent to the AI');
+ok(/2 needing you/.test(aiMail.subject || ''), 'AI headline used: ' + aiMail.subject);
+ok(/This brief: ~\$/.test(aiMail.htmlBody || ''), 'spend line shown');
+ok(Object.values(pages).some(p => txtOf(p.properties.Name) === 'Send Winter availability' && p.properties.Status.select.name === 'Needs review'), 'AI task lands in Needs review');
+AI_REPLY = () => ({ code: 400, text: '{"type":"error","error":{"message":"Your credit balance is too low to access the Anthropic API."}}' });
+run('AI credit error falls back', () => E.eveningBrief());
+const fb = mails[mails.length - 1] || {};
+ok(/^Tomorrow · /.test(fb.subject || '') && /out of credit/.test(fb.htmlBody || ''), 'rules brief sent, saying the AI is out of credit');
+ok(!!props.AI_PAUSED_UNTIL, 'AI paused for a few days');
+const before = aiCalls.length;
+run('paused AI is not called', () => E.morningBrief());
+ok(aiCalls.length === before, 'no AI call while paused');
+setSetting('ai_mode', 'off');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
