@@ -1,6 +1,6 @@
 import {
   DB, TZ, bare, txt, sel, msel, dat, notion, queryAll, assertParent, settingsMap,
-  upsertSetting, torontoDate, checkAuth, sessionCookie, spendLimited
+  upsertSetting, torontoDate, checkAuth, sessionCookie, spendLimited, guessGate, safeEqual
 } from './_lib.js';
 
 const PROJECT_STAGES = ['Not started','Applied','Screening','Testing','Interview','References','Medical','Offer','In progress','Blocked','Closed'];
@@ -33,11 +33,13 @@ const DEFAULT_SETTINGS = {
   site_aliases:        { value: 'EO=Etobicoke Olympium', about: 'Short names people use for sites, as SHORT=Full name, comma separated' },
   rule_tasks:          { value: 'on', about: 'on = a work or VIP email asking you something suggests a "Reply to…" task' },
   attention_stale_days:{ number: 10, about: 'Days before an untouched Must-know item clears itself' },
-  app_url:             { value: 'https://the-database-aidan-avila.vercel.app', about: 'Where the brief email links to' }
+  app_url:             { value: 'https://the-database-aidan-avila.vercel.app', about: 'Where the brief email links to' },
+  ai_budget_month:     { number: 5, about: 'Most the AI may spend in a month, in dollars — at the cap the rules brief takes over' },
+  quiet_evening:       { value: 'short', about: 'When nothing needs you tomorrow: short email, skip it, or full' }
 };
 
 /* rows the engine writes; shown as status, never as editable settings */
-const STATUS_ROWS = ['engine_last_run', 'engine_last_error', 'sort_last_run', 'sort_backlog', 'ai_spend_month'];
+const STATUS_ROWS = ['engine_last_run', 'engine_last_error', 'sort_last_run', 'sort_backlog', 'ai_spend_month', 'backup_last_run'];
 const SCHEDULE_SETTING_NAMES = ['brief_morning_time', 'brief_evening_time', 'weekly_review_time', 'sort_every_hours'];
 
 const firstImageUrl = p => {
@@ -448,7 +450,15 @@ const ACTIONS = {
 
   /* ---------- Info tab: certifications and records ---------- */
 
-  async info({ unlock }) {
+  async info({ unlock }, req) {
+    let sensitiveOk = false;
+    if (unlock) {
+      const gate = guessGate(req || { headers: {} }, 'sensitive', 5);
+      if (gate.blocked) throw new Error('Too many wrong Sensitive passwords — wait 15 minutes');
+      sensitiveOk = !!process.env.SENSITIVE_PASSCODE
+        && safeEqual(String(unlock).trim(), String(process.env.SENSITIVE_PASSCODE).trim());
+      if (!sensitiveOk) gate.miss();
+    }
     const [certs, records] = await Promise.all([queryAll(DB.certs), queryAll(DB.info)]);
     const now = new Date();
     const c = certs.map(p => {
@@ -463,8 +473,6 @@ const ACTIONS = {
       };
     }).filter(x => x.status !== 'Retired')
       .sort((a, b) => a.days === null ? 1 : b.days === null ? -1 : a.days - b.days);
-    const sensitiveOk = !!process.env.SENSITIVE_PASSCODE
-      && String(unlock || '').trim() === String(process.env.SENSITIVE_PASSCODE).trim();
     const r = records.map(p => {
       const sensitive = !!(p.properties.Sensitive || {}).checkbox;
       const locked = sensitive && !sensitiveOk;
@@ -771,6 +779,66 @@ const ACTIONS = {
     }
     await notion('pages/' + id, 'PATCH', { properties: props });
     return { ok: true, spawned };
+  },
+
+  /* Done on a parent can take its open subtasks with it */
+  async completeSubtasks({ id }) {
+    await assertParent(id, ['tasks']);
+    const subs = await queryAll(DB.tasks, { filter: { and: [
+      { property: 'Parent task', relation: { contains: id } },
+      { property: 'Status', select: { does_not_equal: 'Done' } }
+    ] } });
+    for (const p of subs) {
+      await notion('pages/' + p.id, 'PATCH', { properties: {
+        Status: { select: { name: 'Done' } }, 'Done at': { date: { start: new Date().toISOString() } }
+      } });
+    }
+    return { ok: true, done: subs.length, ids: subs.map(p => p.id) };
+  },
+
+  async reopenTasks({ ids }) {
+    for (const id of (ids || []).slice(0, 50)) {
+      await assertParent(id, ['tasks']);
+      await notion('pages/' + id, 'PATCH', { properties: { Status: { select: { name: 'Open' } } } });
+    }
+    return { ok: true };
+  },
+
+  /*
+   * For a Shortcut that sends Apple Reminders: one way, phone to Notion,
+   * add-only. A reminder already sent (same title, Source Shortcut) only
+   * has its due date updated; nothing is ever closed or deleted here.
+   */
+  async syncReminders({ reminders }) {
+    const list = Array.isArray(reminders) ? reminders.slice(0, 100) : [];
+    let created = 0, updated = 0, skipped = 0;
+    for (const r of list) {
+      const title = String((r && (r.title || r.Title || r.name)) || '').trim().slice(0, 190);
+      if (!title) { skipped++; continue; }
+      const due = String((r && (r.due || r.Due || r.dueDate)) || '').trim().slice(0, 10);
+      const found = await notion(`databases/${DB.tasks}/query`, 'POST', { filter: { and: [
+        { property: 'Name', title: { equals: title } },
+        { property: 'Source', select: { equals: 'Shortcut' } }
+      ] }, page_size: 1 });
+      if (found.results.length) {
+        const page = found.results[0];
+        if (/^\d{4}-\d{2}-\d{2}$/.test(due) && due !== dat(page.properties.Due)) {
+          await notion('pages/' + page.id, 'PATCH', { properties: { Due: { date: { start: due } } } });
+          updated++;
+        }
+      } else {
+        await ACTIONS.addTask({ name: title, due, source: 'Shortcut' });
+        created++;
+      }
+    }
+    return { created, updated, skipped };
+  },
+
+  /* browser errors, to Vercel's logs — capped so a loop can't flood them */
+  async reportError({ message, where, stack }) {
+    if (spendLimited('client-error', 100)) return { ok: true, dropped: true };
+    console.error('[app]', String(where || '').slice(0, 60), String(message || '').slice(0, 300), String(stack || '').slice(0, 600));
+    return { ok: true };
   },
 
   /* Undo for Done: reopen, and remove the repeat it spawned (if untouched) */

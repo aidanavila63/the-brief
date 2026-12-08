@@ -15,6 +15,8 @@ jobs:
       - run: npm install --no-audit --no-fund
       - name: Engine rules (59 real inboxes)
         run: node engine/tests/rules.test.cjs
+      - name: Signed email buttons, quiet evenings, AI cap
+        run: node engine/tests/links.test.cjs
       - name: Server checks
         run: node tests/api.test.mjs
       - name: Syntax

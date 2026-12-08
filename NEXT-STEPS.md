@@ -9,8 +9,10 @@ Do these in order. Each step says what success looks like.
 2. **Paste the engine.** Open the Apps Script project → `Code.gs` → select all → paste all of `engine/Code.gs` from the zip → Save.
    Success: the save icon stops spinning with no red error bar.
 
-3. **Run `setUpTriggers`** (function picker at the top → Run).
+3. **Run `setUpTriggers`** (function picker at the top → Run). Google will ask for permission again, because the engine now also saves a weekly backup to Drive — choose your account, Advanced, then Allow.
    Success: the log lists "every 1 h sortInbox (mode: on)" plus the morning, evening and Sunday triggers.
+
+   Optional: run `backupToDrive` once now. Success: a folder "The Brief backups" appears in your Drive with one .json file.
 
 4. **Run `previewSort`** once.
    Success: the log lists what *would* be filed — check nothing important is headed for Db/Promos or Db/Updates. If something is, add the sender to **Settings → People → Always show mail from** in the app.
@@ -22,9 +24,16 @@ Do these in order. Each step says what success looks like.
 7. **Open the app on your iPhone** and sign in once. It remembers you for 60 days; the passcode is no longer stored on the phone.
    Success: Today loads; Settings shows an **Engine status** card.
 
-8. **Shortcuts** (optional): POST to `https://<your app>/api/notion` with header `x-passcode: <your passcode>` and JSON like `{"action":"logHabitByName","name":"water"}`, `{"action":"addTask","name":"…","source":"Shortcut"}` or `{"action":"summary"}` for a widget.
+8. **Shortcuts** (optional): POST to `https://<your app>/api/notion` with header `x-passcode: <your passcode>` and JSON like `{"action":"logHabitByName","name":"water"}`, `{"action":"addTask","name":"…","source":"Shortcut"}`, `{"action":"syncReminders","reminders":[{"title":"…","due":"2026-12-20"}]}` or `{"action":"summary"}` for a widget.
+
+   **Forward to Brief** needs no setup: forward any email to aidanavila63+brief@gmail.com and it becomes a task within the hour.
 
 9. **So Claude can push directly next time:** install the Claude GitHub App on the `the-brief` repo at https://github.com/apps/claude/installations/select_target.
+
+## Good to know
+- Buttons in brief emails (Seen, Accept, Add to calendar, habits) now work for 7 days and no longer carry the web-app secret. Buttons in briefs sent before this update stop working — use a newer brief or the app.
+- Quiet evenings (nothing needs you tomorrow) get a short email. Settings → The brief → Quiet evenings changes that to Skip or Full.
+- AI, if you turn it on, stops at $5 a month by default (Settings → The brief → AI spending cap).
 
 ## If something looks wrong
 - No brief arrived: Settings → Engine status. "Last problem" in red says what failed; Apps Script → Executions has the full error.

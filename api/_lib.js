@@ -144,6 +144,19 @@ function noteFail(req) {
   FAILS.set(ip, (FAILS.get(ip) || []).concat([Date.now()]));
 }
 
+/* a separate brake for the Sensitive password, so wrong guesses there can't lock you out of the app */
+const BUCKETS = new Map();
+export function guessGate(req, bucket, limit) {
+  const key = bucket + ':' + ipOf(req), now = Date.now();
+  const recent = (BUCKETS.get(key) || []).filter(t => now - t < 15 * 60 * 1000);
+  BUCKETS.set(key, recent);
+  return {
+    blocked: recent.length >= limit,
+    miss: () => BUCKETS.set(key, recent.concat([now]))
+  };
+}
+export { safeEqual };
+
 export function passcodeMatches(supplied) {
   return passcode().length >= 4 && safeEqual(String(supplied || '').trim(), passcode());
 }

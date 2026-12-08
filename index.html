@@ -235,6 +235,13 @@ a{color:var(--accent);text-decoration:none}
 .statusgrid b{color:var(--dim);font-weight:500}
 .statusgrid .bad{color:var(--alert)}
 .box{min-width:26px;min-height:26px}
+.row[data-swipe]{position:relative;touch-action:pan-y;transition:transform .18s ease}
+.row.swiping{transition:none}
+.swipehint{position:absolute;top:0;bottom:0;display:flex;align-items:center;font-size:12px;font-weight:700;color:var(--accent);pointer-events:none}
+#ptr{height:0;overflow:hidden;text-align:center;font-size:12px;color:var(--dim);transition:height .15s ease}
+#ptr.on{height:34px;line-height:34px}
+.whatsnew ul{margin:8px 0 0;padding-left:18px;font-size:14px;line-height:1.55;color:var(--dim)}
+.toast .act{color:var(--text);text-decoration:underline}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}}
 </style>
 </head>
@@ -251,6 +258,7 @@ a{color:var(--accent);text-decoration:none}
 <h1>The Brief</h1>
 <div class="date" id="today"></div>
 </header>
+<div id="ptr">Release to refresh</div>
 <div id="offlineBar" class="bar" style="display:none"></div>
 <div id="updateBar" class="bar" style="display:none">A new version is ready &middot; <button onclick="location.reload()">Update</button></div>
 <main id="main"><div class="spin">Loading&hellip;</div></main>
@@ -301,6 +309,11 @@ const span = document.createElement('span'); span.textContent = String(msg && ms
 el.appendChild(span);
 let timer = null;
 const close = function(){ clearTimeout(timer); if(el.parentNode) el.parentNode.removeChild(el); };
+if(opts.action){
+const a = document.createElement('button'); a.className = 'act'; a.textContent = opts.action.label;
+a.onclick = function(){ close(); try{ opts.action.fn(); }catch(e){} };
+el.appendChild(a);
+}
 if(opts.undo){
 const b = document.createElement('button'); b.textContent = 'Undo';
 b.onclick = function(){ close(); try{ opts.undo(); }catch(e){} };
@@ -310,7 +323,7 @@ const x = document.createElement('button'); x.textContent = '\u00d7'; x.setAttri
 el.appendChild(x);
 box.appendChild(el);
 while(box.children.length > 3) box.removeChild(box.firstChild);
-timer = setTimeout(close, opts.undo ? 6000 : (opts.error ? 7000 : 3000));
+timer = setTimeout(close, opts.action ? 9000 : opts.undo ? 6000 : (opts.error ? 7000 : 3000));
 }
 function oops(e){ toast(e, {error:true}); }
 
@@ -584,14 +597,47 @@ if(PASS) headers['x-passcode'] = PASS;
 let r;
 try{
 r = await fetch('/api/notion', {method:'POST', headers:headers, credentials:'same-origin',
-body: JSON.stringify(Object.assign({action:action}, args))});
+body: JSON.stringify(Object.assign({action:action}, args, {__replay:undefined}))});
 }catch(e){
+if(QUEUEABLE[action] && !args.__replay){ queuePush(action, args); return {queued:true}; }
 const err = new Error("You're offline \u2014 that didn't reach Notion"); err.offline = true; throw err;
 }
 let j = {};
 try{ j = await r.json(); }catch(e){}
 if(!r.ok){ const err = new Error(j.error || ('HTTP '+r.status)); err.status = r.status; throw err; }
 return j;
+}
+
+/*
+ * Taps made with no signal are kept on the phone and sent, in order, when
+ * the connection is back. Only changes that are safe to send late.
+ */
+const QUEUEABLE = {toggleHabit:1, setStatus:1, setNote:1, addTask:1, ack:1, unack:1, snooze:1, setTaskPriority:1,
+  dropTask:1, restoreTask:1, undoDone:1, dismissReview:1, muteSender:1, unmuteSender:1};
+function queueLoad(){ try{ return JSON.parse(localStorage.getItem('queue:writes')||'[]'); }catch(e){ return []; } }
+function queueSave(q){ try{ localStorage.setItem('queue:writes', JSON.stringify(q)); }catch(e){} }
+function queuePush(action, args){
+const q = queueLoad(); q.push({action:action, args:args, at:Date.now()}); queueSave(q.slice(-200));
+updateQueueBar();
+}
+let FLUSHING = false;
+async function flushQueue(){
+if(FLUSHING) return; FLUSHING = true;
+let q = queueLoad(), sent = 0;
+while(q.length){
+const item = q[0];
+try{ await api(item.action, Object.assign({}, item.args, {__replay:true})); sent++; }
+catch(e){ if(e.offline) break; console.warn('dropped a saved change', item.action, e.message); }
+q.shift(); queueSave(q);
+}
+FLUSHING = false;
+updateQueueBar();
+if(sent){ toast('Sent ' + sent + ' change' + (sent>1?'s':'') + ' made offline'); refreshQuietly(); }
+}
+function updateQueueBar(){
+const n = queueLoad().length, b = $('#offlineBar'); if(!b) return;
+if(n && !navigator.onLine){ b.textContent = "Offline \u2014 " + n + " change" + (n>1?'s':'') + " saved on this phone, sent when you're back online"; b.style.display='block'; }
+else if(!n && b.textContent.indexOf('saved on this phone')>=0){ b.style.display='none'; }
 }
 
 async function signIn(code){
@@ -634,13 +680,14 @@ D = c.v; showOffline(c.at);
 }
 BOOTED_DATE = D.date;
 restoreNoteDraft();
+if(queueLoad().length) setTimeout(flushQueue, 500);
 applyAccent();
 loadCats();
 loadProjects();
 loadContacts();
 $('#gate').style.display='none';
 $('#app').style.display='block';
-$('#today').textContent = new Date().toLocaleDateString(undefined,{weekday:'long', day:'numeric', month:'long'});
+stampUpdated();
 document.querySelectorAll('.tabbar button').forEach(function(b){ b.classList.toggle('on', b.dataset.tab===TAB); });
 render();
 }catch(e){
@@ -660,10 +707,10 @@ const newDay = BOOTED_DATE && localIso() !== BOOTED_DATE;
 if(newDay || Date.now() - HIDDEN_AT > 5*60*1000){
 DAY = null; WX = newDay ? null : WX; HIST = newDay ? null : HIST;
 if(newDay){ NOTE_DRAFT = null; }
-api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); render(); }).catch(function(){});
+api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); stampUpdated(); render(); }).catch(function(){});
 }
 });
-window.addEventListener('online', function(){ if(D) api('bootstrap').then(function(d){ D=d; cacheSave('boot', d); showOffline(null); render(); }).catch(function(){}); });
+window.addEventListener('online', function(){ flushQueue(); if(D) api('bootstrap').then(function(d){ D=d; cacheSave('boot', d); showOffline(null); render(); }).catch(function(){}); });
 
 async function checkVersion(){
 try{
@@ -710,7 +757,16 @@ const t = (D.open||[]).filter(function(x){ return x.id===id; })[0];
 optimistic(function(){
 D.open = D.open.filter(function(t){ return t.id !== id; });
 }, 'setStatus', {id:id, status:'Done'}, function(r){
-toast('Done' + (t ? ': ' + t.name : '') + (r && r.spawned ? ' \u2014 next one added' : ''), {undo:function(){
+const openSubs = t && t.progress ? (t.progress.total - t.progress.done) : 0;
+toast('Done' + (t ? ': ' + t.name : '') + (r && r.spawned ? ' \u2014 next one added' : '')
++ (openSubs ? ' \u2014 ' + openSubs + ' subtask' + (openSubs>1?'s':'') + ' still open' : ''), {
+action: openSubs ? {label:'Finish them', fn:function(){
+api('completeSubtasks', {id:id}).then(function(x){
+refreshQuietly();
+toast('Finished ' + x.done + ' subtask' + (x.done===1?'':'s'), {undo:function(){ api('reopenTasks', {ids:x.ids}).then(refreshQuietly).catch(oops); }});
+}).catch(oops);
+}} : null,
+undo:function(){
 api('undoDone', {id:id, spawned:r && r.spawned}).then(refreshQuietly).catch(function(e){ oops(e.message); });
 }});
 if(r && r.spawned) refreshQuietly();
@@ -798,7 +854,7 @@ return D.habits.map(function(h){ return '<div class="row">'
 let DAY_LOADING = false;
 async function loadDay(){
 if(DAY_LOADING) return; DAY_LOADING = true;
-try{ DAY = await api('today'); cacheSave('day', DAY); }
+try{ DAY = await api('today'); cacheSave('day', DAY); setBadge(); }
 catch(e){
 const c = e.offline ? cacheLoad('day') : null;
 DAY = c ? c.v : {error:e.message};
@@ -831,7 +887,7 @@ const acts = listKey && (i.id || i.threadId)
 + '<button onclick="attnAct(\''+listKey+'\','+n+',\'snooze\')">Tomorrow</button>'
 + (i.sender ? '<button onclick="attnAct(\''+listKey+'\','+n+',\'mute\')">Mute sender</button>' : '')
 + '</div>' : '';
-return '<div class="row"><span class="txt" style="font-size:15px">'
+return '<div class="row"'+(acts ? ' data-swipe="attn" data-list="'+listKey+'" data-n="'+n+'"' : '')+'><span class="txt" style="font-size:15px">'
 + (link ? '<a href="'+safeUrl(link)+'" target="_blank">'+title+'</a>' : title)
 + (i.line ? '<span class="sub">'+esc(i.line)+'</span>' : '')
 + acts
@@ -841,12 +897,82 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 }).join('');
 }
 
+/*
+ * Swipe a row: right completes a task or marks an item seen; left bins the
+ * task or hides the item until tomorrow. Both come with Undo. Vertical
+ * scrolling is left alone unless the finger clearly moves sideways.
+ */
+(function(){
+let row = null, x0 = 0, y0 = 0, dx = 0, sideways = null;
+document.addEventListener('touchstart', function(e){
+const r = e.target.closest && e.target.closest('.row[data-swipe]');
+if(!r || e.target.closest('button,a,input,select,textarea')) { row = null; return; }
+row = r; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; dx = 0; sideways = null;
+}, {passive:true});
+document.addEventListener('touchmove', function(e){
+if(!row) return;
+const mx = e.touches[0].clientX - x0, my = e.touches[0].clientY - y0;
+if(sideways===null && (Math.abs(mx)>10 || Math.abs(my)>10)) sideways = Math.abs(mx) > Math.abs(my)*1.5;
+if(!sideways) return;
+dx = Math.max(-120, Math.min(120, mx));
+row.classList.add('swiping');
+row.style.transform = 'translateX('+dx+'px)';
+}, {passive:true});
+document.addEventListener('touchend', function(){
+if(!row) return;
+const r = row; row = null;
+r.classList.remove('swiping');
+r.style.transform = '';
+if(!sideways || Math.abs(dx) < 80) return;
+const right = dx > 0;
+if(r.dataset.swipe==='task'){ right ? completeTask(r.dataset.id) : binTask(r.dataset.id); }
+else if(r.dataset.swipe==='attn'){ attnAct(r.dataset.list, Number(r.dataset.n), right ? 'ack' : 'snooze'); }
+});
+})();
+
+/* pull down at the top of the page to refresh */
+(function(){
+let y0 = null, pulled = 0;
+document.addEventListener('touchstart', function(e){ y0 = (window.scrollY<=0 && !e.target.closest('textarea,input,select,.row[data-swipe]')) ? e.touches[0].clientY : null; pulled = 0; }, {passive:true});
+document.addEventListener('touchmove', function(e){
+if(y0===null) return;
+pulled = e.touches[0].clientY - y0;
+const p = $('#ptr'); if(p) p.classList.toggle('on', pulled > 70);
+}, {passive:true});
+document.addEventListener('touchend', function(){
+const p = $('#ptr'); if(p) p.classList.remove('on');
+if(y0!==null && pulled > 70) refreshAll();
+y0 = null; pulled = 0;
+});
+})();
+let UPDATED_AT = null;
+function stampUpdated(){
+UPDATED_AT = new Date();
+const el = $('#today'); if(!el) return;
+el.textContent = new Date().toLocaleDateString(undefined,{weekday:'long', day:'numeric', month:'long'})
++ ' \u00b7 updated ' + UPDATED_AT.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+}
+function refreshAll(){
+DAY = null; WX = null; HIST = null; CONF = null;
+api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); stampUpdated(); render(); })
+.catch(function(e){ oops(e.message); });
+}
+
+/* the Must-know count on the home-screen icon (iOS 16.4+) */
+function setBadge(){
+try{
+if(!('setAppBadge' in navigator)) return;
+const n = DAY && !DAY.stale && DAY.payload ? (DAY.payload.mustKnow||[]).length : 0;
+n ? navigator.setAppBadge(n).catch(function(){}) : navigator.clearAppBadge().catch(function(){});
+}catch(e){}
+}
+
 /* Seen clears it, Tomorrow hides it a day, Mute files that sender away from now on */
 function attnAct(listKey, n, what){
 const P = (DAY && DAY.payload) || {};
 const list = P[listKey] || [];
 const item = list[n]; if(!item) return;
-const removeIt = function(){ P[listKey] = list.filter(function(x){ return x !== item; }); render(); };
+const removeIt = function(){ P[listKey] = list.filter(function(x){ return x !== item; }); render(); setBadge(); };
 const putBack = function(){ P[listKey] = (P[listKey]||[]).slice(); P[listKey].splice(n, 0, item); render(); };
 const ref = {id:item.id, threadId:item.threadId};
 removeIt();
@@ -1104,6 +1230,22 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + '</div>';
 }
 
+const WHATS_NEW = {id:'2026-12-r2', items:[
+'Free brief: built by rules, no AI credit needed. AI is optional in Settings.',
+'Inbox sorting now runs every hour. Settings \u2192 Email sorting.',
+'Must know: Seen, Tomorrow and Mute sender. Swipe right for Seen, left for Tomorrow.',
+'Tasks: swipe right to complete, left to bin, with Undo.',
+'Forward any email to aidanavila63+brief@gmail.com to make it a task.',
+'Works offline: taps are saved and sent when you\'re back online. Pull down to refresh.'
+]};
+function whatsNewCard(){
+try{ if(localStorage.getItem('seen:whatsnew')===WHATS_NEW.id) return ''; }catch(e){ return ''; }
+return '<div class="card whatsnew">' + labelIco("What's new", 'bell')
++ '<ul>' + WHATS_NEW.items.map(function(t){ return '<li>'+esc(t)+'</li>'; }).join('') + '</ul>'
++ '<div class="pair"><button class="btn small" onclick="dismissWhatsNew()">Got it</button></div></div>';
+}
+function dismissWhatsNew(){ try{ localStorage.setItem('seen:whatsnew', WHATS_NEW.id); }catch(e){} render(); }
+
 function viewToday(){
 if(!DAY) { loadDay(); return '<div class="spin">Loading&hellip;</div>'; }
 if(DAY.error) return '<div class="card"><div class="empty">'+esc(DAY.error)+'</div></div>';
@@ -1253,8 +1395,48 @@ const order = secPrefs.order.filter(function(k){ return sections.hasOwnProperty(
 const orderedHtml = order.filter(function(k){ return secPrefs.hidden.indexOf(k)<0; })
   .map(function(k){ return sections[k]; }).join('');
 
-return head + nextCard + duo + focus + needsAttentionCard(P, D) + pair + review + staleNote + orderedHtml;
+return whatsNewCard() + head + nextCard + duo + focus + needsAttentionCard(P, D) + pair + review + staleNote + orderedHtml;
 }
+
+/* task pills: top level so their onclick handlers can find them */
+const PRIORITY_CYCLE = {'':'Low', 'Low':'Medium', 'Medium':'High', 'High':''};
+function progressBar(p){
+if(!p || !p.total) return '';
+const pct = Math.round(p.done/p.total*100);
+const full = p.done>=p.total;
+return '<span class="pbar" aria-label="'+p.done+' of '+p.total+' done">'
++ '<span class="pbar-fill'+(full?' full':'')+'" style="width:'+pct+'%"></span></span>'
++ '<span class="pbar-label">'+p.done+'/'+p.total+'</span>';
+}
+
+function priorityPill(t){
+const cls = t.priority==='High' ? 'hot' : (t.priority==='Medium' ? 'warm' : '');
+return '<button class="pill pribtn '+cls+'" onclick="cyclePriority(\''+t.id+'\',\''+(t.priority||'')+'\')" aria-label="Priority, tap to change">'
++ esc(t.priority || 'Priority') + '</button>';
+}
+function cyclePriority(id, current){
+const next = PRIORITY_CYCLE[current] !== undefined ? PRIORITY_CYCLE[current] : 'Low';
+optimistic(function(){
+const t = (D.open||[]).find(function(x){ return x.id===id; });
+if(t) t.priority = next;
+}, 'setTaskPriority', {id:id, priority:next});
+}
+
+const STATUS_CYCLE = {'Open':'Waiting', 'Waiting':'Blocked', 'Blocked':'Open'};
+function statusPill(t){
+const s = t.status || 'Open';
+const cls = s==='Blocked' ? 'hot' : (s==='Waiting' ? 'warm' : 'quiet');
+return '<button class="pill pribtn '+cls+'" onclick="cycleStatus(\''+t.id+'\',\''+s+'\')" aria-label="Status, tap to change">'
++ esc(s) + '</button>';
+}
+function cycleStatus(id, current){
+const next = STATUS_CYCLE[current] || 'Waiting';
+optimistic(function(){
+const t = (D.open||[]).find(function(x){ return x.id===id; });
+if(t) t.status = next;
+}, 'setStatus', {id:id, status:next});
+}
+
 
 function viewTasks(){
 const all = D.open || [];
@@ -1294,44 +1476,6 @@ return '<div class="row subtask subtask-input">'
 + `<button class="btn small" onclick="addSubtask('${parentId}')">Add</button></div>`;
 }
 
-const PRIORITY_CYCLE = {'':'Low', 'Low':'Medium', 'Medium':'High', 'High':''};
-function progressBar(p){
-if(!p || !p.total) return '';
-const pct = Math.round(p.done/p.total*100);
-const full = p.done>=p.total;
-return '<span class="pbar" aria-label="'+p.done+' of '+p.total+' done">'
-+ '<span class="pbar-fill'+(full?' full':'')+'" style="width:'+pct+'%"></span></span>'
-+ '<span class="pbar-label">'+p.done+'/'+p.total+'</span>';
-}
-
-function priorityPill(t){
-const cls = t.priority==='High' ? 'hot' : (t.priority==='Medium' ? 'warm' : '');
-return '<button class="pill pribtn '+cls+'" onclick="cyclePriority(\''+t.id+'\',\''+(t.priority||'')+'\')" aria-label="Priority, tap to change">'
-+ esc(t.priority || 'Priority') + '</button>';
-}
-function cyclePriority(id, current){
-const next = PRIORITY_CYCLE[current] !== undefined ? PRIORITY_CYCLE[current] : 'Low';
-optimistic(function(){
-const t = (D.open||[]).find(function(x){ return x.id===id; });
-if(t) t.priority = next;
-}, 'setTaskPriority', {id:id, priority:next});
-}
-
-const STATUS_CYCLE = {'Open':'Waiting', 'Waiting':'Blocked', 'Blocked':'Open'};
-function statusPill(t){
-const s = t.status || 'Open';
-const cls = s==='Blocked' ? 'hot' : (s==='Waiting' ? 'warm' : 'quiet');
-return '<button class="pill pribtn '+cls+'" onclick="cycleStatus(\''+t.id+'\',\''+s+'\')" aria-label="Status, tap to change">'
-+ esc(s) + '</button>';
-}
-function cycleStatus(id, current){
-const next = STATUS_CYCLE[current] || 'Waiting';
-optimistic(function(){
-const t = (D.open||[]).find(function(x){ return x.id===id; });
-if(t) t.status = next;
-}, 'setStatus', {id:id, status:next});
-}
-
 function dueLabel(due){
 if(!due) return '';
 const d = new Date(due+'T12:00:00');
@@ -1347,7 +1491,7 @@ const dueLbl = dueLabel(t.due);
 const repeatIco = t.repeat ? '<svg class="attnico" style="stroke:var(--faint)" viewBox="0 0 24 24">'+ICONS.repeat+'</svg>' : '';
 const sub = [!isSub && !hideProject && t.project, dueLbl, t.age>13 ? t.age+' days old' : ''].filter(Boolean).join(' &middot; ');
 const subChip = (!isSub && t.progress) ? progressBar(t.progress) : '';
-return '<div class="row'+(isSub?' subtask':'')+'">'
+return '<div class="row'+(isSub?' subtask':'')+'" data-swipe="task" data-id="'+esc(t.id)+'">'
 + `<button class="box" onclick="completeTask('${t.id}')"></button>`
 + '<span class="txt">'+esc(t.name)+subChip+(!isSub?priorityPill(t):'')+(!isSub?statusPill(t):'')+(sub?'<span class="sub">'+repeatIco+sub+'</span>':(repeatIco?'<span class="sub">'+repeatIco+'repeats '+esc(t.repeat).toLowerCase()+'</span>':''))+'</span>'
 + (isSub ? '' : `<button class="addsub" onclick="toggleSubtaskInput('${t.id}')" aria-label="Add subtask">+</button>`)
@@ -2110,7 +2254,9 @@ vip_senders:'Always show mail from',
 muted_senders:'Never show mail from',
 site_aliases:'Site nicknames',
 rule_tasks:'Suggest "Reply to…" tasks',
-app_url:'App address (for the email link)'
+app_url:'App address (for the email link)',
+ai_budget_month:'AI spending cap per month ($)',
+quiet_evening:'Quiet evenings'
 };
 
 async function loadConf(){
@@ -2134,6 +2280,11 @@ rule_tasks: [
   {value:'off', label:'Off'}
 ],
 sort_every_hours: null,
+quiet_evening: [
+  {value:'short', label:'Short email'},
+  {value:'skip', label:'Skip it'},
+  {value:'full', label:'Full brief anyway'}
+],
 task_sort: [
   {value:'oldest', label:'Oldest first'},
   {value:'newest', label:'Newest first'},
@@ -2173,7 +2324,7 @@ const SETTING_GROUPS = [
   keys:['my_addresses','work_domains','vip_senders','muted_senders','site_aliases'],
   meta:'Comma separated. VIP mail always surfaces and is never filed; muted mail never surfaces. Mute from any Must-know item too.' },
 { label:'The brief', icon:ICONS.doc,
-  keys:['ai_mode','rule_tasks','ai_model','app_url'],
+  keys:['ai_mode','ai_budget_month','quiet_evening','rule_tasks','ai_model','app_url'],
   meta:'Rules are free and run every time. AI is optional \u2014 if credit runs out it pauses itself for 3 days and the rules take over.' },
 { label:'Schedule', icon:ICONS.clock,
   keys:['brief_morning_time','brief_evening_time','weekly_review_time'],
@@ -2237,6 +2388,14 @@ return '<div class="card">' + labelIco('Engine status', 'check', 'Written by App
 + row('Last sort', (st.sort_last_run||{}).value)
 + ((st.sort_backlog||{}).value ? row('Old mail clean-up', st.sort_backlog.value) : '')
 + row('Last problem', err || 'none', !!err && err.slice(0,16) >= run.slice(0,16))
++ row('Last backup', (st.backup_last_run||{}).value || 'not yet \u2014 runs with the Sunday review')
++ (function(){
+const spend = st.ai_spend_month || {};
+const thisMonth = spend.value === localIso().slice(0,7);
+const capRow = (CONF.settings||[]).filter(function(x){ return x.name==='ai_budget_month'; })[0];
+const cap = capRow && capRow.number != null ? capRow.number : 5;
+return row('AI this month', '$' + (thisMonth ? Number(spend.number||0) : 0).toFixed(2) + ' of $' + Number(cap).toFixed(2) + ' cap');
+})()
 + '</div>'
 + (ageH!==null && ageH>14 ? '<div class="meta" style="margin-top:10px;color:var(--alert)">No brief in over 14 hours \u2014 open Apps Script, check Executions, then run setUpTriggers.</div>' : '')
 + '</div>';
@@ -2428,6 +2587,15 @@ if(!r.ok) throw new Error(j.error);
 if(!j.sent) oops(j.skipped ? ('Not sent: ' + j.skipped) : 'Registered, but nothing was sent. Try turning notifications off and on again.'); else toast('Sent \u2014 it should arrive in a few seconds');
 }catch(e){ oops(e.message); }
 }
+
+let ERRORS_SENT = 0;
+function reportError(message, where, stack){
+if(ERRORS_SENT >= 5 || !D) return;
+ERRORS_SENT++;
+api('reportError', {message:String(message||'').slice(0,300), where:where||TAB, stack:String(stack||'').slice(0,600)}).catch(function(){});
+}
+window.addEventListener('error', function(e){ reportError(e.message, 'error:'+TAB, e.error && e.error.stack); });
+window.addEventListener('unhandledrejection', function(e){ const r = e.reason||{}; if(r.offline || r.status) return; reportError(r.message||String(r), 'promise:'+TAB, r.stack); });
 
 if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(function(){});
 boot().then(checkVersion);

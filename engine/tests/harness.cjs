@@ -3,16 +3,18 @@
 const fs = require('fs'), vm = require('vm'), path = require('path');
 module.exports = function load(settings) {
   settings = settings || {};
-  const props = {};
+  const props = { WEB_SECRET: 'test-secret-123', WEB_APP_URL: 'https://script.example/exec' };
   const rows = Object.keys(settings).map(k => ({ properties: {
-    Name: { title: [{ plain_text: k }] }, Value: { rich_text: [{ plain_text: String(settings[k]) }] } } }));
+    Name: { title: [{ plain_text: k }] }, Value: { rich_text: [{ plain_text: String(settings[k]) }] },
+    'Number value': { number: settings[k] !== '' && !isNaN(Number(settings[k])) ? Number(settings[k]) : null } } }));
   const pad = n => String(n).padStart(2, '0');
   const ctx = {
     console, BigInt, Date, Math, JSON, Object, Array, String, Number, RegExp,
     Logger: { log: () => {} },
     PropertiesService: { getScriptProperties: () => ({
       getProperty: k => props[k] || null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: k => { delete props[k]; } }) },
-    Utilities: { formatDate: (d, tz, p) => {
+    Utilities: { computeHmacSha256Signature: (v, k) => Array.from(require('crypto').createHmac('sha256', k).update(v).digest()).map(b => b > 127 ? b - 256 : b),
+      formatDate: (d, tz, p) => {
       const t = new Date(d.toLocaleString('en-US', { timeZone: 'America/Toronto' }));
       const M = ['January','February','March','April','May','June','July','August','September','October','November','December'];
       const D = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
@@ -29,6 +31,6 @@ module.exports = function load(settings) {
   };
   vm.createContext(ctx);
   const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-  vm.runInContext(code + '\n;this.__x = { describeThread, senderContext, tierOf, isNoise, sortDecision, triage, gistOf, siteIn, buildPlainBrief, threadLink, scoreThread, COVERAGE_RE };', ctx);
+  vm.runInContext(code + '\n;this.__x = { describeThread, senderContext, tierOf, isNoise, sortDecision, triage, gistOf, siteIn, buildPlainBrief, threadLink, scoreThread, COVERAGE_RE, actionLink, signedLink, linkStatus, isQuietDay, aiOverBudget, captureAddress };', ctx);
   return ctx.__x;
 };

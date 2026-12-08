@@ -10,8 +10,15 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - **Server.** Shared `api/_lib.js`; every write checks the page belongs to The Brief; repeat tasks never land in the past; web-push 4; `/api/health`, `/api/version`; security headers.
 - **Repo.** CI, 2-hourly uptime check, monthly dependency updates.
 
+## 8 Dec 2026 — round 2
+- **Engine:** Forward to Brief (`+brief@` → Open task, labelled Db/Captured); weekly review lists the loudest bulk senders with their unsubscribe links; weekly JSON backup of every table to Drive ("The Brief backups", newest 8 kept); quiet evenings get a short email (`quiet_evening` short/skip/full); AI monthly cap (`ai_budget_month`, default $5, fails closed); brief push carries the Must-know count as the icon badge; email buttons are HMAC-signed and expire after 7 days (the raw secret is only accepted for setuptriggers/loc/doPost); hiring watch and schedule refresh run even with sorting off.
+- **Server:** `completeSubtasks`, `reopenTasks`, `syncReminders`, `reportError` (to Vercel logs, capped); Sensitive password locks for 15 min after 5 wrong tries, separately from sign-in.
+- **App:** offline taps queue and send later; swipe right/left on tasks (complete/bin) and Must-know (Seen/Tomorrow); pull to refresh with an "updated" time; icon badge; "Finish them" for open subtasks; What's new card; AI spend and last backup on Engine status; fixed the priority/status pills, which never worked (their handlers were nested inside viewTasks).
+- Tests: `node engine/tests/links.test.cjs` (signed links, quiet day, AI cap).
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.
 - Notion rejects a whole request if one property name doesn't exist — add columns in Notion before code writes them.
+- Functions called from inline `onclick` must be top level — two pills were dead for months because their handlers were declared inside `viewTasks()`.
 - Gmail tab for one message: search `rfc822msgid:<Message-ID header>` — not the Gmail message id.

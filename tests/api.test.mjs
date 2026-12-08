@@ -2,7 +2,7 @@
 process.env.APP_PASSCODE = 'test-pass-1234';
 process.env.NOTION_TOKEN = 'x';
 const { nextDueDate } = await import('../api/notion.js');
-const { checkAuth, sessionCookie, torontoDate } = await import('../api/_lib.js');
+const { checkAuth, sessionCookie, torontoDate, guessGate } = await import('../api/_lib.js');
 let pass = 0, fail = 0;
 const ok = (cond, name) => { if (cond) pass++; else { fail++; console.log('FAIL', name); } };
 
@@ -20,6 +20,11 @@ const cookie = sessionCookie(false).split(';')[0];
 ok(checkAuth(req({ cookie })) === null, 'session cookie passes');
 ok((checkAuth(req({ cookie: 'brief_session=forged' })) || [])[0] === 401, 'forged cookie refused');
 ok(/HttpOnly/.test(sessionCookie(false)) && /Max-Age=0/.test(sessionCookie(true)), 'cookie is HttpOnly, logout clears it');
+
+const gr = { headers: { 'x-forwarded-for': '9.9.9.9' } };
+for (let i = 0; i < 5; i++) guessGate(gr, 'sensitive', 5).miss();
+ok(guessGate(gr, 'sensitive', 5).blocked, 'five wrong Sensitive passwords lock that for a while');
+ok(checkAuth(Object.assign({}, gr, { headers: Object.assign({ 'x-passcode': 'test-pass-1234' }, gr.headers) })) === null, '...without locking you out of the app');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

@@ -1,7 +1,7 @@
 // The Brief service worker: the app shell offline, push notifications.
 // Never caches /api/ or anything from another site (Open-Meteo, Notion's
 // expiring image links) — those used to pile up in the cache forever.
-const CACHE = 'brief-shell-v38';
+const CACHE = 'brief-shell-v39';
 const SHELL = ['/', '/index.html', '/manifest.json', '/icons/icon-192.png', '/apple-touch-icon.png'];
 const SLOW_MS = 3000;   // on a weak signal, the saved app opens after 3 s
 

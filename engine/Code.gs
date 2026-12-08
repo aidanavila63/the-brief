@@ -270,6 +270,8 @@ function runBrief(mode) {
     reason = 'AI paused until ' + pausedUntil + ' after a billing error';
   } else if (!worthAsking) {
     reason = 'nothing on the calendar and nothing in the inbox worth reading — no credits spent';
+  } else if (aiOverBudget()) {
+    reason = 'AI reached this month\'s cap (ai_budget_month) — rules brief instead';
   } else {
     try { result = askClaude(data); wrote = true; }
     catch (e) {
@@ -349,6 +351,10 @@ function runBrief(mode) {
     } catch (e) { Logger.log('task failed: ' + e); }
   });
 
+  // a quiet evening: nothing needs you tomorrow, so a short email (or none)
+  const quietSetting = String(setText('quiet_evening', 'short')).toLowerCase();
+  data.quiet = mode === 'evening' && quietSetting !== 'full' && isQuietDay(result, data);
+
   // 2. save the brief page
   const html = renderHtml(result, data);
   let pageUrl = '';
@@ -371,12 +377,16 @@ function runBrief(mode) {
       ${pageUrl ? ` &nbsp;·&nbsp; <a href="${pageUrl}" style="color:#6B6A63">Notion copy</a>` : ''}
       ${aiMode === 'auto' && reason && /credit/i.test(reason)
         ? ' &nbsp;·&nbsp; <a href="https://console.anthropic.com/settings/billing" style="color:#6B6A63">Add Anthropic credits</a>' : ''}</p>`;
-  MailApp.sendEmail({
-    to: CFG.email,
-    subject: `${label} · ${fmt(target, 'EEE MMM d')} — ${result.headline || 'Brief'}`,
-    htmlBody: html + spendLine + footerLinks,
-    name: 'The Brief'
-  });
+  if (data.quiet && quietSetting === 'skip') {
+    Logger.log('quiet evening — no email sent (quiet_evening = skip)');
+  } else {
+    MailApp.sendEmail({
+      to: CFG.email,
+      subject: `${label} · ${fmt(target, 'EEE MMM d')} — ${result.headline || 'Brief'}`,
+      htmlBody: html + spendLine + footerLinks,
+      name: 'The Brief'
+    });
+  }
 
   // 4. push: the top of the brief, so the lock screen alone is useful
   const top = []
@@ -385,13 +395,30 @@ function runBrief(mode) {
     .concat((result.coverage || []).filter(c => !c.settled).map(c => 'Coverage: ' + (c.title || c.site)))
     .concat((data.certs || []).filter(c => c.days <= 14).map(c => c.name + (c.lapsed ? ' lapsed' : ' — ' + c.days + 'd left')))
     .slice(0, 3);
-  pushApp(`${label} · ${result.headline || 'Brief'}`,
-          top.length ? top.join('\n') : 'Nothing needs you.',
-          '/?view=today', 'brief', 'brief-' + data.isoDate);
+  if (!(data.quiet && quietSetting === 'skip')) {
+    pushApp(`${label} · ${result.headline || 'Brief'}`,
+            top.length ? top.join('\n') : 'Nothing needs you.',
+            '/?view=today', 'brief', 'brief-' + data.isoDate, (result.mustKnow || []).length);
+  }
 
   setStatus('engine_last_run', fmt(new Date(), 'yyyy-MM-dd HH:mm') + ' · ' + mode +
             ' · ' + (wrote ? 'AI' : 'rules') + (reason ? ' · ' + reason : ''));
   Logger.log('%s brief sent for %s', mode, data.isoDate);
+}
+
+/*
+ * The monthly AI cap (Settings: ai_budget_month, dollars, default 5). If the
+ * spend row can't be read, the AI is skipped — failing closed, so a broken
+ * check can never be why money is spent.
+ */
+function aiOverBudget() {
+  try {
+    const cap = setNum('ai_budget_month', 5);
+    if (!cap || cap <= 0) return true;
+    const row = settings().ai_spend_month || {};
+    const spent = row.text === fmt(new Date(), 'yyyy-MM') ? (row.num || 0) : 0;
+    return spent >= cap;
+  } catch (e) { return true; }
 }
 
 /*
@@ -400,7 +427,19 @@ function runBrief(mode) {
  * passcode is moved into a header so it isn't left in request logs.
  * kind "brief" and "hiring" are allowed through quiet hours.
  */
-function pushApp(title, body, url, kind, tag) {
+/* nothing needs you: no hiring, must-know, open coverage, near deadlines, invites or meetings to confirm */
+function isQuietDay(result, data) {
+  const soon = fmt(addDays(new Date(), 2), 'yyyy-MM-dd');
+  return !(data.hiring || []).length
+    && !(result.mustKnow || []).length
+    && !(result.coverage || []).some(c => !c.settled)
+    && !(result.remember || []).some(r => { const m = String(r.line || '').match(/by (\d{4}-\d{2}-\d{2})/); return m && m[1] <= soon; })
+    && !(data.certs || []).some(c => c.days <= 14)
+    && !(data.invites || []).length
+    && !(data.proposals || []).length;
+}
+
+function pushApp(title, body, url, kind, tag, badge) {
   const hook = PROP.getProperty('PUSH_WEBHOOK');
   if (!hook) return false;
   try {
@@ -410,7 +449,7 @@ function pushApp(title, body, url, kind, tag) {
       method: 'post',
       contentType: 'application/json',
       headers: m ? { 'x-passcode': decodeURIComponent(m[1]) } : {},
-      payload: JSON.stringify({ title: title, body: body || '', url: url || '/', kind: kind || '', tag: tag || '' }),
+      payload: JSON.stringify({ title: title, body: body || '', url: url || '/', kind: kind || '', tag: tag || '', badge: badge || 0 }),
       muteHttpExceptions: true
     });
     if (res.getResponseCode() >= 300) Logger.log('push %s: %s', res.getResponseCode(), res.getContentText().slice(0, 200));
@@ -1288,12 +1327,61 @@ function appUrl() {
   return u.replace(/\/dev(\?|$)/, '/exec$1');
 }
 
-function habitLink(habitId, dateStr) {
+/*
+ * Buttons in emails are signed and expire after 7 days, instead of carrying
+ * the web-app secret itself. A forwarded or old brief can't be used to tick
+ * habits, clear items or answer invitations, and the secret never leaves
+ * this script. ?t=<secret> is still accepted for the calls that come from
+ * the app's server and from Shortcuts (setuptriggers, loc, doPost).
+ */
+const LINK_DAYS = 7;
+
+function signParams(params) {
+  const base = Object.keys(params).filter(k => k !== 's' && k !== 't').sort()
+    .map(k => k + '=' + params[k]).join('&');
+  const raw = Utilities.computeHmacSha256Signature(base, webSecret());
+  return raw.map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('').slice(0, 24);
+}
+
+function actionLink(params) {
   const u = appUrl();
   if (!u) return '';
-  return u + '?t=' + encodeURIComponent(webSecret()) +
-         '&date=' + encodeURIComponent(dateStr) +
-         (habitId ? '&habit=' + encodeURIComponent(habitId) : '');
+  const p = {};
+  Object.keys(params).forEach(k => { if (params[k] !== undefined && params[k] !== '') p[k] = String(params[k]); });
+  p.x = fmt(addDays(new Date(), LINK_DAYS), 'yyyyMMdd');
+  p.s = signParams(p);
+  return u + '?' + Object.keys(p).map(k => k + '=' + encodeURIComponent(p[k])).join('&');
+}
+
+/* 'reply=accept&id=abc' plus an action, as a signed link */
+function signedLink(action, extra) {
+  const params = { action: action };
+  String(extra || '').split('&').filter(Boolean).forEach(kv => {
+    const i = kv.indexOf('=');
+    if (i > 0) params[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1));
+  });
+  return actionLink(params);
+}
+
+/* 'secret', 'signed', 'expired' or '' */
+function linkStatus(p) {
+  if (p.t && safeEqual(String(p.t), webSecret())) return 'secret';
+  if (!p.s || !p.x) return '';
+  if (!safeEqual(signParams(p), String(p.s))) return '';
+  if (String(p.x) < fmt(new Date(), 'yyyyMMdd')) return 'expired';
+  return 'signed';
+}
+
+function safeEqual(a, b) {
+  a = String(a); b = String(b);
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+function habitLink(habitId, dateStr) {
+  return actionLink({ date: dateStr, habit: habitId || '' });
 }
 
 /*
@@ -1303,9 +1391,7 @@ function habitLink(habitId, dateStr) {
  * brief becomes a place you can clear the rest without going back.
  */
 function remainingHtml() {
-  const link = (action, extra) => appUrl()
-    ? appUrl() + '?t=' + encodeURIComponent(webSecret()) + '&action=' + action + '&' + extra
-    : '';
+  const link = (action, extra) => signedLink(action, extra);
   let html = '';
 
   try {
@@ -1360,7 +1446,16 @@ function remainingHtml() {
 
 function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.t !== webSecret()) return page('<p class="m">That link isn\'t valid.</p>');
+  const how = linkStatus(p);
+  if (how === 'expired') {
+    return page('<p class="d">The Brief</p><h1>Link expired</h1>'
+      + '<p class="m">Buttons in a brief work for ' + LINK_DAYS + ' days. Open The Brief app, or use a newer brief.</p>');
+  }
+  if (!how) return page('<p class="m">That link isn\'t valid. Buttons from briefs sent before December 2026 no longer work \u2014 use a newer brief or the app.</p>');
+  // the raw secret is only for server-to-server calls, never for email buttons
+  if (how === 'secret' && ['setuptriggers', 'loc'].indexOf(p.action) === -1) {
+    return page('<p class="m">That link isn\'t valid here.</p>');
+  }
 
   // remote reschedule — called by the app right after saving a schedule
   // time in Settings, so "Save" can actually take effect without a manual
@@ -1449,8 +1544,7 @@ function doGet(e) {
       }});
       return page('<p class="d">Added to your calendar</p><h1>' + esc(r.name) + '</h1>'
         + '<p class="m">' + esc(fmt(new Date(r.start), 'EEE d MMM, HH:mm')) + '<br><br>'
-        + '<a href="' + appUrl() + '?t=' + encodeURIComponent(webSecret())
-        + '&action=undoev&id=' + encodeURIComponent(r.id)
+        + '<a href="' + signedLink('undoev', 'id=' + encodeURIComponent(r.id))
         + '" style="color:#B0442E">Undo</a></p>'
         + remainingHtml());
     } catch (err) {
@@ -2187,7 +2281,7 @@ function renderHtml(r, data) {
     if (!items || !items.length) return '';
     return `<h2 style="${S.h2}">${title}</h2>` + items.map(i => {
       const ack = (withAck && i.id && appUrl())
-        ? `<a href="${appUrl()}?t=${encodeURIComponent(webSecret())}&action=ack&id=${encodeURIComponent(i.id)}"
+        ? `<a href="${signedLink('ack', 'id=' + encodeURIComponent(i.id))}"
              style="display:inline-block;margin-top:8px;font-size:12px;font-weight:700;
              color:#B0442E;text-decoration:none;border:1px solid #E4E3DC;
              border-radius:3px;padding:6px 10px">Mark as seen</a>`
@@ -2204,9 +2298,7 @@ function renderHtml(r, data) {
        ${strong ? 'background:#C6613F;color:#FFFFFF;border:1px solid #C6613F'
                 : 'color:#6B6A63;border:1px solid #E4E3DC'}">${label}</a>`;
 
-  const link = (action, extra) => appUrl()
-    ? appUrl() + '?t=' + encodeURIComponent(webSecret()) + '&action=' + action + '&' + extra
-    : '';
+  const link = (action, extra) => signedLink(action, extra);
 
   const invites = (data.invites && data.invites.length && appUrl())
     ? `<h2 style="${S.h2}">Invitations waiting</h2>` + data.invites.map(v =>
@@ -2347,13 +2439,13 @@ function renderHtml(r, data) {
     ${ackList('Worth remembering', r.remember, true)}
     ${proposals}
     ${coverage}
-    ${projects}
-    ${waiting}
-    ${ackList('Good to see', r.goodToSee, false)}
-    ${openList}
-    ${staleList}
+    ${data.quiet ? '' : projects}
+    ${data.quiet ? '' : waiting}
+    ${data.quiet ? '' : ackList('Good to see', r.goodToSee, false)}
+    ${data.quiet ? '' : openList}
+    ${data.quiet ? '' : staleList}
     ${nothing}
-    ${habitStrip}
+    ${data.quiet ? `<p style="font-size:12px;color:#B4B3A8;margin:14px 0 0">A quiet evening, so a short brief. Tasks and the rest are in the app.</p>` : habitStrip}
     ${plainNote}
   </div></div>`;
 }
@@ -3165,8 +3257,14 @@ function sortThreads(threads, scope, preview) {
 
 function sortInbox() {
   return runSafely('sortInbox', () => {
+    safe(captureForwarded, null);
     const mode = sortMode();
-    if (mode === 'off') { Logger.log('sort_mode is off'); return; }
+    if (mode === 'off') {
+      Logger.log('sort_mode is off');
+      safe(hiringWatch, null);
+      safe(refreshTodayEvents, null);
+      return;
+    }
     const preview = mode === 'preview';
     const days = PROP.getProperty('SORT_FIRST_DONE') ? 2 : 14;
     const scope = 'in:inbox newer_than:' + days + 'd';
@@ -3182,6 +3280,106 @@ function sortInbox() {
     safe(hiringWatch, null);
     safe(refreshTodayEvents, null);
   });
+}
+
+/*
+ * Forward to Brief. Anything sent or forwarded to your address with +brief
+ * (aidanavila63+brief@gmail.com — Gmail delivers it to you, no setup)
+ * becomes an Open task, linked to the email, then is filed under
+ * Db/Captured. "Fwd:" is trimmed off the name. Runs with every sort.
+ */
+function captureAddress() {
+  return String(CFG.email).replace('@', '+brief@');
+}
+
+function captureForwarded() {
+  const threads = GmailApp.search('deliveredto:' + captureAddress() + ' -label:Db/Captured newer_than:14d', 0, 30);
+  if (!threads.length) return 0;
+  const captured = labelFor('Db/Captured');
+  let made = 0;
+  threads.forEach(th => {
+    try {
+      const id = th.getId();
+      if (!taskAlreadyOfferedFor(id)) {
+        const msgs = th.getMessages();
+        const first = msgs[0];
+        let name = String(th.getFirstMessageSubject() || '').replace(/^\s*((fwd?|fw|re)\s*:\s*)+/i, '').trim();
+        if (!name) name = String(first.getPlainBody() || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (!name) name = 'Email from ' + nameOf(first.getFrom());
+        notion('pages', 'post', { parent: { database_id: CFG.db.tasks }, properties: {
+          Name: { title: [{ text: { content: name.slice(0, 190) } }] },
+          Status: { select: { name: 'Open' } },
+          Source: { select: { name: 'Email' } },
+          Link: { url: threadLink(id) },
+          ThreadId: { rich_text: [{ text: { content: id } }] },
+          MsgCount: { number: msgs.length }
+        }});
+        made++;
+        Logger.log('captured as a task: %s', name);
+      }
+      th.addLabel(captured);
+      th.moveToArchive();
+    } catch (e) { Logger.log('capture failed: ' + e); }
+  });
+  return made;
+}
+
+/*
+ * The senders that filled the bulk tabs this week, loudest first, each with
+ * its own unsubscribe link from the List-Unsubscribe header. For the
+ * weekly review: quieter inbox at the source, not just better sorting.
+ */
+function loudestSenders(days, max) {
+  const q = 'newer_than:' + (days || 7) + 'd (category:promotions OR category:social OR category:updates OR category:forums)';
+  const threads = GmailApp.search(q, 0, 250);
+  if (!threads.length) return [];
+  const ctx = senderContext();
+  const msgs = GmailApp.getMessagesForThreads(threads);
+  const by = {};
+  msgs.forEach(list => {
+    const m = list[list.length - 1];
+    const from = m.getFrom();
+    const addr = addrOf(from);
+    if (!addr || isMine(addr, ctx) || senderMatches(ctx.vip, addr, nameOf(from))) return;
+    const key = addr.split('@')[1] || addr;
+    if (!by[key]) by[key] = { name: nameOf(from) || key, domain: key, count: 0, unsub: '', last: m };
+    by[key].count++;
+  });
+  const top = Object.keys(by).map(k => by[k]).sort((a, b) => b.count - a.count).slice(0, max || 8);
+  top.forEach(t => {
+    let h = '';
+    try { h = String(t.last.getHeader('List-Unsubscribe') || ''); } catch (e) {}
+    const links = (h.match(/<([^>]+)>/g) || []).map(x => x.slice(1, -1));
+    t.unsub = links.find(u => /^https:\/\//i.test(u)) || links.find(u => /^mailto:/i.test(u)) || '';
+    delete t.last;
+  });
+  return top;
+}
+
+/*
+ * Weekly backup: every Brief table from Notion, as one JSON file in Drive
+ * ("The Brief backups"), keeping the newest 8. Free, and enough to rebuild
+ * from if a table is ever emptied by mistake.
+ */
+function backupToDrive() {
+  const out = { at: new Date().toISOString(), tables: {} };
+  let rows = 0;
+  Object.keys(CFG.db).forEach(k => {
+    try {
+      const pages = notionAll(`databases/${CFG.db[k]}/query`, {});
+      out.tables[k] = pages.map(p => ({ id: p.id, created: p.created_time, edited: p.last_edited_time, properties: p.properties }));
+      rows += pages.length;
+    } catch (e) { out.tables[k] = { error: String(e).slice(0, 200) }; }
+  });
+  const it = DriveApp.getFoldersByName('The Brief backups');
+  const folder = it.hasNext() ? it.next() : DriveApp.createFolder('The Brief backups');
+  folder.createFile('brief-backup-' + fmt(new Date(), 'yyyy-MM-dd') + '.json', JSON.stringify(out), 'application/json');
+  const files = [];
+  const fit = folder.getFiles();
+  while (fit.hasNext()) files.push(fit.next());
+  files.sort((a, b) => b.getDateCreated() - a.getDateCreated()).slice(8).forEach(f => f.setTrashed(true));
+  setStatus('backup_last_run', fmt(new Date(), 'yyyy-MM-dd HH:mm') + ' · ' + rows + ' rows');
+  return rows;
 }
 
 function previewSort() {
@@ -3984,6 +4182,8 @@ function weeklyReviewRun() {
     if (p && p.days === 0) payLine = 'Payday ' + fmt(addDays(now, i), 'EEEE MMM d') + '.';
   }
   const sortedWeek = String(setText('sort_last_run', ''));
+  const loud = safe(() => loudestSenders(7, 8), []);
+  const backedUp = safe(backupToDrive, null);
 
   const S = {
     body: 'margin:0;padding:28px 20px;background:#FCFCFB;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#2E2C27',
@@ -4029,10 +4229,19 @@ function weeklyReviewRun() {
     <h2 style="${S.h2}">Still open — oldest first</h2>
     ${open.length ? open.map(li).join('') : `<p style="${S.dim}">Empty list. Rare and good.</p>`}
 
+    ${loud.length ? `<h2 style="${S.h2}">Loudest senders this week</h2>
+    ${loud.map(l => `<p style="${S.row}">${esc(l.name)} <span style="color:#B4B3A8"> &nbsp;${l.count} email${l.count === 1 ? '' : 's'}</span>${
+        l.unsub ? ` &nbsp;<a href="${esc(l.unsub)}" style="color:#C6613F;font-size:12px;font-weight:700;text-decoration:none">Unsubscribe</a>` : ''}</p>`).join('')}
+    <p style="font-size:12px;color:#B4B3A8;margin:10px 0 0">Sorting already files these. Unsubscribing stops them arriving at all.</p>` : ''}
+
     <h2 style="${S.h2}">For your career bank</h2>
     <p style="${S.dim}">Anything from this week worth adding to your résumé — a course, a
       certification, a shift you led, a problem you solved? Note it in today's log.</p>
     ${sortedWeek ? `<p style="font-size:12px;color:#8A8980;margin:28px 0 0">Inbox sorting: ${esc(sortedWeek)}</p>` : ''}
+    <p style="font-size:12px;color:#8A8980;margin:6px 0 0">${backedUp !== null
+      ? 'Backup saved to Drive \u2014 ' + backedUp + ' rows, in "The Brief backups".'
+      : '<span style="color:#C6613F">Backup did not run \u2014 open Apps Script and run backupToDrive once to allow Drive.</span>'}</p>
+    <p style="font-size:12px;color:#8A8980;margin:6px 0 0">Forward anything to ${esc(captureAddress())} to make it a task.</p>
   </div></div>`;
 
   MailApp.sendEmail({
