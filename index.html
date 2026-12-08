@@ -735,6 +735,7 @@ const newDay = BOOTED_DATE && localIso() !== BOOTED_DATE;
 if(newDay || Date.now() - HIDDEN_AT > 5*60*1000){
 DAY = null; WX = newDay ? null : WX; HIST = newDay ? null : HIST;
 if(newDay){ NOTE_DRAFT = null; }
+TOMORROW = null;
 api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); stampUpdated(); render(); }).catch(function(){});
 }
 });
@@ -981,7 +982,7 @@ el.textContent = new Date().toLocaleDateString(undefined,{weekday:'long', day:'n
 + ' \u00b7 updated ' + UPDATED_AT.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
 }
 function refreshAll(){
-DAY = null; WX = null; HIST = null; CONF = null;
+DAY = null; WX = null; HIST = null; CONF = null; TOMORROW = null; MR = null;
 api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); stampUpdated(); render(); })
 .catch(function(e){ oops(e.message); });
 }
@@ -1322,6 +1323,31 @@ return '<div class="card whatsnew">' + labelIco("What's new", 'bell')
 }
 function dismissWhatsNew(){ try{ localStorage.setItem('seen:whatsnew', WHATS_NEW.id); }catch(e){} render(); }
 
+/* after 6pm, once the evening brief has written tomorrow, a small look ahead */
+let TOMORROW = null, TOMORROW_LOADING = false;
+function tomorrowIso(){ const d = new Date(); d.setDate(d.getDate()+1); const p=n=>(n<10?'0':'')+n; return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()); }
+function tomorrowCard(){
+if(new Date().getHours() < 18) return '';
+if(!TOMORROW && !TOMORROW_LOADING){
+TOMORROW_LOADING = true;
+api('today', {date: tomorrowIso()}).then(function(t){ TOMORROW = t; TOMORROW_LOADING = false; if(TAB==='today') render(); })
+.catch(function(){ TOMORROW = {stale:true}; TOMORROW_LOADING = false; });
+return '';
+}
+if(!TOMORROW || TOMORROW.stale || TOMORROW.day !== tomorrowIso() || !TOMORROW.payload) return '';
+const T = TOMORROW.payload;
+const evs = (T.events||[]).filter(function(e){ return !e.allDay; }).slice(0, 4);
+const allDay = (T.events||[]).filter(function(e){ return e.allDay; }).map(function(e){ return e.title; });
+return '<div class="card">' + labelIco('Tomorrow', 'clock', T.headline || '')
++ '<div style="height:8px"></div>'
++ (allDay.length ? '<div class="sub" style="margin-bottom:6px">All day: '+esc(allDay.join(', '))+'</div>' : '')
++ (evs.length ? evs.map(function(e){ return '<div class="row"><span class="txt" style="font-size:15px">'
++ esc(clock(e.start)) + ' &nbsp;' + esc(e.title) + (e.where?'<span class="sub">'+esc(e.where)+'</span>':'') + '</span></div>'; }).join('')
+: '<div class="empty" style="font-size:13px">Nothing booked.</div>')
++ (T.weatherNudge ? '<div class="sub" style="color:var(--accent);margin-top:8px">'+esc(T.weatherNudge)+'</div>' : '')
++ '</div>';
+}
+
 function viewToday(){
 if(!DAY) { loadDay(); return '<div class="spin">Loading&hellip;</div>'; }
 if(DAY.error) return '<div class="card"><div class="empty">'+esc(DAY.error)+'</div></div>';
@@ -1491,7 +1517,7 @@ const order = secPrefs.order.filter(function(k){ return sections.hasOwnProperty(
 const orderedHtml = order.filter(function(k){ return secPrefs.hidden.indexOf(k)<0; })
   .map(function(k){ return sections[k]; }).join('');
 
-return whatsNewCard() + head + nextCard + focusCard() + duo + focus + needsAttentionCard(P, D) + pair + review + staleNote + orderedHtml;
+return whatsNewCard() + head + nextCard + focusCard() + duo + focus + needsAttentionCard(P, D) + pair + review + staleNote + orderedHtml + tomorrowCard();
 }
 
 /* task pills: top level so their onclick handlers can find them */

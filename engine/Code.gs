@@ -399,6 +399,7 @@ function runBrief(mode) {
     .concat((result.mustKnow || []).map(i => i.title))
     .concat((result.coverage || []).filter(c => !c.settled).map(c => 'Coverage: ' + (c.title || c.site)))
     .concat((data.certs || []).filter(c => c.days <= 14).map(c => c.name + (c.lapsed ? ' lapsed' : ' — ' + c.days + 'd left')))
+    .concat((data.openTasks || []).filter(t => t.due && t.due <= data.isoDate).map(t => 'Due' + (t.due < data.isoDate ? ' (overdue)' : '') + ': ' + t.name))
     .slice(0, 3);
   if (!(data.quiet && quietSetting === 'skip')) {
     pushApp(`${label} · ${result.headline || 'Brief'}`,
