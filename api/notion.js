@@ -35,7 +35,8 @@ const DEFAULT_SETTINGS = {
   attention_stale_days:{ number: 10, about: 'Days before an untouched Must-know item clears itself' },
   app_url:             { value: 'https://the-database-aidan-avila.vercel.app', about: 'Where the brief email links to' },
   ai_budget_month:     { number: 5, about: 'Most the AI may spend in a month, in dollars — at the cap the rules brief takes over' },
-  quiet_evening:       { value: 'short', about: 'When nothing needs you tomorrow: short email, skip it, or full' }
+  quiet_evening:       { value: 'short', about: 'When nothing needs you tomorrow: short email, skip it, or full' },
+  ai_work_text:        { value: 'no', about: 'When AI is on: no = City of Toronto email goes as subject and sender only' }
 };
 
 /* rows the engine writes; shown as status, never as editable settings */

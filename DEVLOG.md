@@ -21,6 +21,10 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - Fixed: the weekly backup skipped Reference; `undoSortLabel` put mail back but the next hourly sort re-filed it (now marked Db/Kept and left alone); the backlog cleaner could use ~48 of Apps Script's ~90 daily minutes (now 3 min every 4 h); an item marked Seen in the app could reopen on the next brief because the app can't count messages (now Seen stores the time and only a newer message reopens it).
 - Checked and fine: every column the code writes exists in Notion; Vercel has APP_PASSCODE, NOTION_TOKEN, SENSITIVE_PASSCODE, ENGINE_URL, ENGINE_SECRET; both app addresses are production aliases with no protection; the page loads nothing from other sites except Open-Meteo (matches the security policy).
 
+## 8 Dec 2026 — round 4
+- Engine: weekly merge of duplicate Daily Log rows (habits combined, notes joined, extras archived); monthly wrap-up email on the 1st (tasks closed, what needed you, habit and note days, emails filed, the month ahead, career-bank prompt); with AI on, City of Toronto email goes as subject and sender only unless `ai_work_text` = yes; a stopped backlog stays stopped after setUpTriggers.
+- App: light theme (Dark / Light / Match phone in Appearance); text no smaller than 11–12 px; remove/add/pin/reorder buttons get ~40 px tap areas; aria-labels on icon-only buttons.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

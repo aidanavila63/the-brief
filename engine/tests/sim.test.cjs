@@ -224,13 +224,13 @@ const ctx = {
   })(),
   ScriptApp: { getProjectTriggers: () => [], deleteTrigger: () => {}, getService: () => ({ getUrl: () => 'https://script.example/exec' }),
     WeekDay: { SUNDAY: 'SUNDAY' },
-    newTrigger: () => { const b = { timeBased: () => b, everyHours: () => b, atHour: () => b, nearMinute: () => b, everyDays: () => b, onWeekDay: () => b, after: () => b, everyMinutes: () => b, create: () => ({}) }; return b; } },
+    newTrigger: () => { const b = { timeBased: () => b, everyHours: () => b, atHour: () => b, nearMinute: () => b, everyDays: () => b, onWeekDay: () => b, onMonthDay: () => b, after: () => b, everyMinutes: () => b, create: () => ({}) }; return b; } },
   HtmlService: { createHtmlOutput: h => ({ html: h, addMetaTag() { return this; }, setTitle() { return this; } }) },
   ContentService: { createTextOutput: t => ({ text: t, setMimeType() { return this; } }), MimeType: { JSON: 'json', TEXT: 'text' } }
 };
 vm.createContext(ctx);
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink };', ctx);
+vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel };', ctx);
 const E = ctx.E;
 ME = E.CFG.email;
 
@@ -325,6 +325,24 @@ ok(labels['Db/Streaks'] && Object.keys(labels['Db/Streaks'].threads).length === 
 ok(labels['Db/Kept'] && Object.keys(labels['Db/Kept'].threads).length >= 2, 'undone mail marked Db/Kept');
 run('sort after undo', () => E.sortInbox());
 ok(Object.keys(labels['Db/Streaks'].threads).length === 0, 'sorting leaves undone mail alone');
+
+/* 7. duplicate log rows, monthly wrap-up, AI privacy */
+const LOG = '65a7f29ecc53480eb8277fd935b755b0';
+const w2 = Object.values(pages).find(p => txtOf(p.properties.Name) === 'Water');
+rowsIn(LOG).forEach(p => { p.archived = true; });
+pageOf(LOG, { Name: { title: [{ text: { content: '2026-12-01' } }] }, Day: { date: { start: '2026-12-01' } }, Note: { rich_text: [{ text: { content: 'Long shift' } }] } });
+pageOf(LOG, { Name: { title: [{ text: { content: '2026-12-01' } }] }, Day: { date: { start: '2026-12-01' } }, 'Habits done': { relation: [{ id: w2.id }] } });
+let mergedN = 0;
+run('merge duplicate log rows', () => { mergedN = E.mergeDuplicateLogRows(); });
+const live = rowsIn(LOG).filter(p => !p.archived);
+ok(mergedN === 1 && live.length === 1, 'two rows for one day became one');
+ok(live[0] && txtOf(live[0].properties.Note) === 'Long shift' && (live[0].properties['Habits done'].relation || []).length === 1, 'the note and the habit both kept');
+run('monthly wrap-up runs', () => E.monthlyWrapUp());
+ok(/^Wrap-up — /.test((mails[mails.length - 1] || {}).subject || ''), 'wrap-up email sent: ' + (mails[mails.length - 1] || {}).subject);
+const compact = E.compactForModel({ mode: 'morning', classified: [
+  { id: 'a', subject: 'Relief list', work: true, snippet: 'staff names and numbers' },
+  { id: 'b', subject: 'Lane ropes', work: false, snippet: 'could you look at the ropes' }] });
+ok(compact.emails[0].text === '' && compact.emails[1].text !== '', 'work email bodies never go to the AI by default');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

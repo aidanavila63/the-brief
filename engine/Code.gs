@@ -109,10 +109,11 @@ function setUpTriggers() {
   ScriptApp.newTrigger('eveningBrief').timeBased().atHour(eve.hour).nearMinute(eve.minute).everyDays(1).create();
   ScriptApp.newTrigger('weeklyReview').timeBased()
     .onWeekDay(ScriptApp.WeekDay.SUNDAY).atHour(week.hour).nearMinute(week.minute).create();
+  ScriptApp.newTrigger('monthlyWrapUp').timeBased().onMonthDay(1).atHour(9).nearMinute(5).create();
   // a backlog run in progress keeps going after a reschedule
   try {
     const st = JSON.parse(PROP.getProperty('BACKLOG_STATE') || '{}');
-    if (st.done !== undefined && !/done/.test(setText('sort_backlog', ''))) {
+    if (st.done !== undefined && !/done|stopped/.test(setText('sort_backlog', ''))) {
       ScriptApp.newTrigger('sortBacklog').timeBased().after(30 * 60 * 1000).create();
     }
   } catch (e) {}
@@ -125,6 +126,7 @@ function setUpTriggers() {
   Logger.log('  %s   morningBrief', hm(morn));
   Logger.log('  %s   eveningBrief', hm(eve));
   Logger.log('  %s Sunday   weeklyReview', hm(week));
+  Logger.log('  09:05 on the 1st   monthlyWrapUp');
   Logger.log('Web app URL: %s', appUrl() || 'NOT DEPLOYED YET — see step 3 of the instructions');
 }
 
@@ -2030,12 +2032,19 @@ Rules:
 }
 
 /* only what the writer needs — each email once, trimmed, no duplicates */
+/*
+ * What the AI sees, when it's on. City of Toronto mail goes as subject and
+ * sender only unless Settings → ai_work_text is "yes" — work email bodies
+ * stay out of a third-party service by default.
+ */
 function compactForModel(data) {
+  const workText = /^(yes|on|true)$/i.test(String(setText('ai_work_text', 'no')));
   return {
     mode: data.mode, date: data.subjectDate,
     emails: (data.classified || []).map(c => ({
       threadId: c.id, subject: c.subject, from: c.fromName || c.from, work: c.work, vip: c.vip,
-      toYou: c.direct, ruleTier: c.tier, why: c.why, text: String(c.snippet || '').slice(0, 300)
+      toYou: c.direct, ruleTier: c.tier, why: c.why,
+      text: (c.work && !workText) ? '' : String(c.snippet || '').slice(0, 300)
     })),
     openTasks: (data.openTasks || []).map(t => t.name),
     waitingOn: (data.waiting || []).map(w => w.who + ': ' + w.subject),
@@ -3393,6 +3402,107 @@ function backupToDrive() {
   return rows;
 }
 
+/*
+ * The app, the engine and an email habit link can each create the same
+ * day's log row at once. Weekly, any day with more than one row is merged
+ * into the oldest: habits combined, notes joined, the extras archived
+ * (Notion keeps them in Trash for 30 days).
+ */
+function mergeDuplicateLogRows() {
+  const since = fmt(addDays(new Date(), -60), 'yyyy-MM-dd');
+  const rows = notionAll(`databases/${CFG.db.log}/query`, {
+    filter: { property: 'Day', date: { on_or_after: since } },
+    sorts: [{ timestamp: 'created_time', direction: 'ascending' }]
+  });
+  const byDay = {};
+  rows.forEach(p => {
+    const day = ((p.properties.Day || {}).date || {}).start || txt(p.properties.Name);
+    if (!day) return;
+    (byDay[day.slice(0, 10)] = byDay[day.slice(0, 10)] || []).push(p);
+  });
+  let merged = 0;
+  Object.keys(byDay).forEach(day => {
+    const list = byDay[day];
+    if (list.length < 2) return;
+    const keep = list[0];
+    const habits = {}, notes = [];
+    list.forEach(p => {
+      ((p.properties['Habits done'] || {}).relation || []).forEach(r => { habits[bare(r.id)] = r.id; });
+      const n = txt(p.properties.Note).trim();
+      if (n && notes.indexOf(n) === -1) notes.push(n);
+    });
+    notion('pages/' + keep.id, 'patch', { properties: {
+      'Habits done': { relation: Object.keys(habits).map(k => ({ id: habits[k] })) },
+      Note: { rich_text: [{ text: { content: notes.join('\n\n').slice(0, 1900) } }] }
+    } });
+    list.slice(1).forEach(p => { notion('pages/' + p.id, 'patch', { archived: true }); merged++; });
+    Logger.log('merged %s log rows for %s', list.length, day);
+  });
+  return merged;
+}
+
+/*
+ * The 1st of each month: last month in numbers. Free, no AI — tasks
+ * closed, habit days, what needed you, what sorting filed, and what's
+ * coming up this month.
+ */
+function monthlyWrapUp() { return runSafely('monthlyWrapUp', monthlyWrapUpRun); }
+
+function monthlyWrapUpRun() {
+  const now = new Date();
+  const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const last = new Date(now.getFullYear(), now.getMonth(), 0);
+  const from = fmt(first, 'yyyy-MM-dd'), to = fmt(last, 'yyyy-MM-dd');
+  const label = fmt(first, 'MMMM yyyy');
+  const between = (prop) => ({ and: [
+    { property: prop, date: { on_or_after: from } }, { property: prop, date: { on_or_before: to } }
+  ] });
+
+  const closed = safe(() => notionAll(`databases/${CFG.db.tasks}/query`, { filter: { and: [
+    { property: 'Status', select: { equals: 'Done' } }
+  ].concat(between('Done at').and) } }), []);
+  const logs = safe(() => notionAll(`databases/${CFG.db.log}/query`, { filter: between('Day') }), []);
+  const habitDays = logs.filter(p => ((p.properties['Habits done'] || {}).relation || []).length).length;
+  const noteDays = logs.filter(p => txt(p.properties.Note).trim()).length;
+  const attention = safe(() => notionAll(`databases/${CFG.db.attention}/query`, {
+    filter: { and: [{ timestamp: 'created_time', created_time: { on_or_after: from } },
+                    { timestamp: 'created_time', created_time: { before: fmt(now, 'yyyy-MM') + '-01' } }] } }), []);
+  const mustKnow = attention.filter(p => ((p.properties.Tier || {}).select || {}).name === 'Must know');
+  const seen = mustKnow.filter(p => /Acknowledged|Replied/.test(((p.properties.Status || {}).select || {}).name || '')).length;
+  let filed = 0;
+  try { filed = JSON.parse(PROP.getProperty('SORT_MONTH') || '{}')[fmt(first, 'yyyy-MM')] || 0; } catch (e) {}
+  const certs = safe(() => certWarnings(fmt(now, 'yyyy-MM-dd')), []).filter(c => c.days <= 45);
+  const ahead = safe(() => getEvents(now, addDays(now, 31)), []).filter(e => !e.allDay).slice(0, 10);
+
+  const S = {
+    body: 'margin:0;padding:28px 20px;background:#FCFCFB;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#2E2C27',
+    wrap: 'max-width:620px;margin:0 auto',
+    h1: 'font-family:Georgia,serif;font-size:26px;line-height:1.25;font-weight:600;margin:0 0 24px',
+    h2: 'font-size:11px;letter-spacing:.1em;text-transform:uppercase;font-weight:700;margin:28px 0 10px',
+    row: 'font-size:14px;line-height:1.6;color:#2E2C27;padding:8px 0;border-top:1px solid #E4E3DC;margin:0',
+    dim: 'font-size:13.5px;line-height:1.6;color:#6B6A63;margin:0'
+  };
+  const stat = (n, what) => `<p style="${S.row}"><strong>${n}</strong> &nbsp;${esc(what)}</p>`;
+  const headline = `${label}: ${closed.length} task${closed.length === 1 ? '' : 's'} closed, ${mustKnow.length} thing${mustKnow.length === 1 ? '' : 's'} needed you.`;
+  const html = `<div style="${S.body}"><div style="${S.wrap}">
+    <h1 style="${S.h1}">${esc(headline)}</h1>
+    <h2 style="${S.h2}">Last month</h2>
+    ${stat(closed.length, 'tasks closed')}
+    ${stat(mustKnow.length, 'emails that needed you' + (mustKnow.length ? ' — ' + seen + ' marked seen or answered' : ''))}
+    ${stat(habitDays, 'days with a habit logged')}
+    ${stat(noteDays, 'days with a note')}
+    ${filed ? stat(filed, 'emails filed away by sorting') : ''}
+    ${closed.length ? `<h2 style="${S.h2}">Closed</h2>` + closed.slice(0, 25).map(p => `<p style="${S.row}">${esc(txt(p.properties.Name))}</p>`).join('') : ''}
+    <h2 style="${S.h2}">This month</h2>
+    ${ahead.map(e => `<p style="${S.row}">${esc(e.day || '')} &nbsp;<span style="color:#6B6A63">${esc(e.startLabel)}</span> &nbsp;${esc(e.title)}</p>`).join('') || `<p style="${S.dim}">Nothing booked yet.</p>`}
+    ${certs.map(c => `<p style="${S.row}">${esc(c.name)} <span style="color:#C6613F"> &nbsp;${c.lapsed ? 'lapsed' : c.days + ' days left'}</span></p>`).join('')}
+    <h2 style="${S.h2}">For your career bank</h2>
+    <p style="${S.dim}">Anything from ${esc(fmt(first, 'MMMM'))} worth keeping — a course, a certification, a shift you led, a call-out you attended?</p>
+  </div></div>`;
+  MailApp.sendEmail({ to: CFG.email, subject: 'Wrap-up — ' + headline, htmlBody: html, name: 'The Brief' });
+  Logger.log('monthly wrap-up sent for %s', label);
+}
+
 function previewSort() {
   const scope = 'in:inbox newer_than:14d';
   const threads = GmailApp.search(scope, 0, 300);
@@ -3412,6 +3522,14 @@ function recordSort(tally) {
     acc.counts[label] = (acc.counts[label] || 0) + tally[k];
   });
   PROP.setProperty('SORT_TALLY', JSON.stringify(acc));
+  try {
+    const mk = fmt(new Date(), 'yyyy-MM');
+    const month = JSON.parse(PROP.getProperty('SORT_MONTH') || '{}');
+    const add = Object.keys(tally).reduce((a, k) => a + tally[k], 0);
+    month[mk] = (month[mk] || 0) + add;
+    Object.keys(month).filter(k => k < fmt(addDays(new Date(), -100), 'yyyy-MM')).forEach(k => delete month[k]);
+    PROP.setProperty('SORT_MONTH', JSON.stringify(month));
+  } catch (e) {}
   const total = Object.keys(acc.counts).reduce((a, k) => a + acc.counts[k], 0);
   setStatus('sort_last_run', fmt(new Date(), 'yyyy-MM-dd HH:mm') + ' · ' + total + ' filed since ' + acc.since);
 }
@@ -3497,6 +3615,7 @@ function runSortBacklogStop() {
   ScriptApp.getProjectTriggers().forEach(tr => {
     if (tr.getHandlerFunction() === 'sortBacklog') ScriptApp.deleteTrigger(tr);
   });
+  setStatus('sort_backlog', 'stopped · ' + fmt(new Date(), 'yyyy-MM-dd HH:mm'));
   Logger.log('backlog stopped');
 }
 
@@ -4209,6 +4328,7 @@ function weeklyReviewRun() {
   }
   const sortedWeek = String(setText('sort_last_run', ''));
   const loud = safe(() => loudestSenders(7, 8), []);
+  const merged = safe(mergeDuplicateLogRows, 0);
   const backedUp = safe(backupToDrive, null);
 
   const S = {
@@ -4267,6 +4387,7 @@ function weeklyReviewRun() {
     <p style="font-size:12px;color:#8A8980;margin:6px 0 0">${backedUp !== null
       ? 'Backup saved to Drive \u2014 ' + backedUp + ' rows, in "The Brief backups".'
       : '<span style="color:#C6613F">Backup did not run \u2014 open Apps Script and run backupToDrive once to allow Drive.</span>'}</p>
+    ${merged ? `<p style="font-size:12px;color:#8A8980;margin:6px 0 0">Merged ${merged} duplicate daily-log row${merged === 1 ? '' : 's'}.</p>` : ''}
     <p style="font-size:12px;color:#8A8980;margin:6px 0 0">Forward anything to ${esc(captureAddress())} to make it a task.</p>
   </div></div>`;
 
