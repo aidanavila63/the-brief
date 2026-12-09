@@ -122,12 +122,15 @@ const threads = FIX.map((f, i) => {
     getFrom: () => f.from, getTo: () => f.to || '', getCc: () => f.cc || '',
     getDate: () => new Date(now - (i % 5) * 3600 * 1000), getPlainBody: () => f.body || '',
     getSubject: () => f.subject, getId: () => 'm' + id,
+    getAttachments: () => (i === 7 ? [{ getName: () => 'Relief list.pdf', getContentType: () => 'application/pdf', getSize: () => 2048, getBytes: () => [37, 80, 68, 70] }] : []),
+    reply: (b, o) => replies.push({ to: f.from, body: b, opts: o, all: false }),
+    replyAll: (b, o) => replies.push({ to: f.from, body: b, opts: o, all: true }),
     getHeader: h => (h === 'List-Unsubscribe' && /R|S|U/.test(f.tab) && !/toronto\.ca|firefighters/.test(f.from) ? '<https://unsub.example/' + i + '>' : '')
   };
   const t = { f, id, msg, tab: TABS[f.tab] || 'primary',
     getId: () => id, getFirstMessageSubject: () => f.subject, isUnread: () => true,
     getMessages: () => [msg], getLastMessageDate: () => msg.getDate(),
-    addLabel: l => { l.threads[id] = t; }, moveToArchive: () => { archived[id] = true; } };
+    addLabel: l => { l.threads[id] = t; }, moveToArchive: () => { archived[id] = true; }, markRead: () => { t.read = true; } };
   return t;
 });
 const capMsg = { getFrom: () => 'Me <' + ME + '>', getTo: () => ME.replace('@', '+brief@'), getCc: () => '',
@@ -136,7 +139,7 @@ const capThread = { id: 'cap1', tab: 'primary', capture: true, f: { subject: 'Fw
   getId: () => 'cap1', getFirstMessageSubject: () => 'Fwd: Parking pass renewals', isUnread: () => true,
   getMessages: () => [capMsg], addLabel: l => { l.threads.cap1 = capThread; }, moveToArchive: () => { archived.cap1 = true; } };
 const ALL = threads.concat([capThread]);
-const searches = [];
+const searches = [], replies = [];
 const GmailApp = {
   search: (q, a, b) => {
     searches.push(q);
@@ -158,7 +161,8 @@ const GmailApp = {
   getUserLabelByName: n => labels[n] || null,
   createLabel: makeLabel,
   moveThreadsToArchive: list => list.forEach(t => { archived[t.getId()] = true; }),
-  moveThreadsToInbox: list => list.forEach(t => { delete archived[t.getId()]; })
+  moveThreadsToInbox: list => list.forEach(t => { delete archived[t.getId()]; }),
+  getAliases: () => ['aidanavila@toronto.ca']
 };
 
 /* ---------- fake Calendar ---------- */
@@ -196,6 +200,8 @@ const ctx = {
   PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] || null,
     setProperty: (k, v) => { props[k] = String(v); }, deleteProperty: k => { delete props[k]; } }) },
   Utilities: {
+    base64Encode: b => Buffer.from(b.map(x => (x + 256) % 256)).toString('base64'),
+    sleep: () => {},
     computeHmacSha256Signature: (v, k) => Array.from(crypto.createHmac('sha256', k).update(v).digest()).map(b => b > 127 ? b - 256 : b),
     getUuid: () => crypto.randomUUID(),
     formatDate: (d, tz, p) => {
@@ -236,7 +242,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, billsBeforePayday, refreshTodayEvents, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
+vm.runInContext(code + '\n;this.E = { CFG, morningBrief, eveningBrief, sortInbox, weeklyReview, doGet, signedLink, setUpTriggers, sortBacklog, undoSortLabel, previewSort, actionLink, monthlyWrapUp, mergeDuplicateLogRows, compactForModel, billsBeforePayday, refreshTodayEvents, cleanBody, resetSettings: () => { SETTINGS_CACHE = null; } };', ctx);
 const E = ctx.E;
 ME = E.CFG.email;
 
@@ -410,19 +416,46 @@ anchorRow.properties['Number value'] = { number: null };
 pageOf(S, { Name: { title: [{ text: { content: 'payday_interval_days' } }] }, 'Number value': { number: 14 } });
 E.resetSettings();
 const REN = '64ceb67a58584b70a6aac52fcab8db61';
-const soon = new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10);
+const soon = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Toronto' });
 pageOf(REN, { Name: { title: [{ text: { content: 'Phone' } }] }, Active: { checkbox: true }, Renews: { date: { start: soon } }, Cost: { number: 45 } });
 pageOf(REN, { Name: { title: [{ text: { content: 'Car insurance' } }] }, Active: { checkbox: true }, Renews: { date: { start: soon } }, Cost: { number: 120 } });
 let bp;
-run('bills before payday', () => { bp = E.billsBeforePayday(new Date().toISOString().slice(0, 10)); });
+run('bills before payday', () => { bp = E.billsBeforePayday(soon); });
 ok(bp && /Before payday/.test(bp.line) && bp.total === 165, 'line lists both bills and the total: ' + (bp && bp.line));
 
 /* 11. the hourly schedule refresh skips the write when nothing changed */
-const todayRow = rowsIn('c82bdcc406554a0eb6e85c2b64e30817').find(p => txtOf(p.properties.Name) === new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10)) || todayRows[0];
+const todayRow = rowsIn('c82bdcc406554a0eb6e85c2b64e30817').find(p => txtOf(p.properties.Name) === new Date().toLocaleDateString('en-CA', { timeZone: 'America/Toronto' })) || todayRows[0];
 const w0 = notionLog.filter(x => x.indexOf('patch pages/' + todayRow.id) === 0).length;
 run('schedule refresh x2', () => { E.refreshTodayEvents(); E.refreshTodayEvents(); });
 const w1 = notionLog.filter(x => x.indexOf('patch pages/' + todayRow.id) === 0).length;
 ok(w1 - w0 <= 1, 'unchanged schedule is not rewritten: ' + (w1 - w0) + ' write(s)');
+
+/* 12. the email reader */
+const reliefT = threads[7];
+const B = a => J(E.doGet({ parameter: Object.assign({ t: 'sim-secret-0001', format: 'json' }, a) }));
+let rd;
+run('reader: open a thread', () => { rd = B({ action: 'thread', id: reliefT.id }); });
+ok(rd.subject === reliefT.f.subject && rd.messages.length === 1 && rd.messages[0].body.length > 0, 'thread opens with its text');
+ok(rd.messages[0].attachments.length === 1 && rd.messages[0].attachments[0].name === 'Relief list.pdf', 'attachments listed');
+ok(reliefT.read === true, 'opening it marks it read');
+run('reader: reply', () => { rd = B({ action: 'reply', id: reliefT.id, body: 'Thanks, got it.', all: 'no' }); });
+ok(rd.ok && replies.length === 1 && replies[0].body === 'Thanks, got it.', 'reply sent');
+ok(replies[0].opts.from === 'aidanavila@toronto.ca', 'work email answered from the work address');
+run('reader: empty reply refused', () => { rd = B({ action: 'reply', id: reliefT.id, body: '  ' }); });
+ok(rd.error && replies.length === 1, 'nothing sent for an empty reply');
+run('reader: attachment', () => { rd = B({ action: 'attachment', id: reliefT.id, m: '0', a: '0' }); });
+ok(rd.data === 'JVBERg==' && rd.type === 'application/pdf', 'attachment comes back as data');
+run('reader: archive', () => { rd = B({ action: 'archive', id: reliefT.id }); });
+ok(rd.ok && archived[reliefT.id], 'archived');
+run('reader: missing thread', () => { rd = B({ action: 'thread', id: 'ffffffffffff' }); });
+ok(/no longer/.test(rd.error || ''), 'a deleted email says so');
+const cleaned = E.cleanBody('Can you cover Saturday?\n\nThanks\n\nOn Mon, Dec 7, 2026 at 9:00 AM Scott wrote:\n> earlier text\n> more');
+ok(cleaned === 'Can you cover Saturday?\n\nThanks', 'quoted history trimmed: ' + JSON.stringify(cleaned));
+const outlook = E.cleanBody('Approved.\n\nFrom: Jessica Amin\nSent: Monday\nTo: Scott\nSubject: EO - Coverage\n\nold text');
+ok(outlook === 'Approved.', 'Outlook-style history trimmed too');
+const mustKnowLinks = ((payload.mustKnow || [])).map(i => i.threadId).filter(Boolean);
+ok(mustKnowLinks.length === (payload.mustKnow || []).length, 'every Must-know item carries the thread id the reader needs');
+ok((payload.coverage || []).every(c => c.threadId), 'coverage items carry thread ids');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

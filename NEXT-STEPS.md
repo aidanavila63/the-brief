@@ -19,8 +19,8 @@ Do these in order. Each step says what success looks like.
 
 5. **Optional: run `sortBacklog`** to clear old inbox mail. It works 3 minutes at a time and carries on by itself every 4 hours until done (kept small so it never crowds out the briefs). `runSortBacklogStop` stops it. `undoSortLabel('Db/Promos')` (any label) puts that mail back in the inbox and marks it Db/Kept so sorting leaves it alone.
 
-6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Needed now: Accept/Decline, adding meetings and email search in the app all go through it.
-   Success: in the app, Database → search a word from a recent email shows an **Email** card with results.
+6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Needed now: reading emails in the app, Accept/Decline, adding meetings and email search all go through it.
+   Success: tap any email in the app (a Must-know item, say) and it opens inside the app with the whole conversation.
 
 7. **Open the app on your iPhone** and sign in once. It remembers you for 60 days; the passcode is no longer stored on the phone.
    Success: Today loads; Settings shows an **Engine status** card.
@@ -32,6 +32,7 @@ Do these in order. Each step says what success looks like.
 9. **So Claude can push directly next time:** install the Claude GitHub App on the `the-brief` repo at https://github.com/apps/claude/installations/select_target.
 
 ## Good to know
+- Emails open inside the app. Reply sends from your work address when the email went to it and that address is set up in Gmail under Settings → Accounts → "Send mail as"; otherwise from your Gmail. "Open in Gmail" is always at the bottom.
 - Buttons in brief emails (Seen, Accept, Add to calendar, habits) now work for 7 days and no longer carry the web-app secret. Buttons in briefs sent before this update stop working — use a newer brief or the app.
 - Quiet evenings (nothing needs you tomorrow) get a short email. Settings → The brief → Quiet evenings changes that to Skip or Full.
 - AI, if you turn it on, stops at $5 a month by default (Settings → The brief → AI spending cap).

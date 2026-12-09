@@ -61,7 +61,10 @@ const engineCalls = [];
 globalThis.fetch = async (url, opt = {}) => {
   if (url.startsWith('https://engine.example/exec')) {
     const u = new URL(url); engineCalls.push(Object.fromEntries(u.searchParams));
-    const body = u.searchParams.get('action') === 'searchmail' ? { results: [{ subject: 'EO coverage', link: 'https://mail.google.com/x' }] } : { ok: true };
+    const act = u.searchParams.get('action');
+    const body = act === 'searchmail' ? { results: [{ subject: 'EO coverage', link: 'https://mail.google.com/x' }] }
+      : act === 'thread' ? { id: u.searchParams.get('id'), subject: 'Relief list', messages: [{ i: 0, from: 'Francesca', body: 'Attached', attachments: [] }] }
+      : { ok: true };
     return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body, headers: { get: () => null } };
   }
   const path = url.replace('https://api.notion.com/v1/', ''), method = opt.method || 'GET';
@@ -161,6 +164,16 @@ const f = await ACTIONS.setFocus({ ids: [weekly.id, parent.id, s1.id, s2.id, 'no
 ok(f.focus.length === 3, 'focus keeps three real ids');
 const boot = await ACTIONS.bootstrap({});
 ok(boot.focus.length === 3, 'bootstrap returns the focus list');
+
+/* email reader */
+const th = await ACTIONS.openThread({ id: '19a2b3c4d5e6f708' });
+ok(th.subject === 'Relief list' && engineCalls[engineCalls.length - 1].action === 'thread', 'open an email through the engine');
+let badId = false; try { await ACTIONS.openThread({ id: 'x" OR 1' }); } catch (e) { badId = /bad email id/.test(e.message); }
+ok(badId, 'odd ids are refused before reaching the engine');
+await ACTIONS.replyThread({ id: '19a2b3c4d5e6f708', body: 'Thanks', all: true });
+ok(engineCalls[engineCalls.length - 1].all === 'yes' && engineCalls[engineCalls.length - 1].body === 'Thanks', 'reply all passed on');
+let empty = false; try { await ACTIONS.replyThread({ id: '19a2b3c4d5e6f708', body: ' ' }); } catch (e) { empty = true; }
+ok(empty, 'an empty reply is never sent');
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

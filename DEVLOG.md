@@ -45,6 +45,12 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - Server: Settings cached 60 s per warm function, cleared on any settings write.
 - App: categories and contacts kept on the phone for 6 h (2 fewer calls per open).
 
+## 8 Dec 2026 — round 8: email reader
+- Every Gmail link in the app opens an in-app reader (delegated click handler; the thread id comes from the link — `thread-f:<decimal>` → hex via BigInt, or the older `#all/<hex>`), so old payloads work too.
+- Engine bridge actions: `thread` (plain text, quoted history trimmed incl. Outlook "From:/Sent:", last 15 messages, attachment list, marks read), `reply` (answers the last message from someone else; uses a matching Gmail "Send mail as" alias, so work mail is answered from work), `archive`, `attachment` (≤3 MB, base64).
+- App: reader sheet with Reply / Reply all, Archive, attachments (photos in the viewer, other files to the iPhone share sheet — needs a fresh tap, so the toast carries Open), Open in Gmail. Email text is shown as plain text, never as HTML.
+- Coverage items now carry `threadId`; tasks return `threadId`.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

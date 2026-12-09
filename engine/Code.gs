@@ -229,7 +229,8 @@ function runBrief(mode) {
     site: c.site || 'site not named',
     settled: c.settled,
     title: c.subject,
-    link: c.link
+    link: c.link,
+    threadId: c.id
   }));
   data.primarySite = primarySite;
 
@@ -1634,6 +1635,15 @@ function bridge(p) {
   const json = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
   try {
     if (p.action === 'searchmail') return json({ results: searchMail(p.q) });
+    if (p.action === 'thread') return json(readThreadForApp(p.id, p.markread !== 'no'));
+    if (p.action === 'reply') return json(replyFromApp(p.id, p.body, p.all === 'yes'));
+    if (p.action === 'archive') {
+      const th = GmailApp.getThreadById(String(p.id || ''));
+      if (!th) return json({ error: 'That email is gone.' });
+      th.moveToArchive();
+      return json({ ok: true });
+    }
+    if (p.action === 'attachment') return json(attachmentForApp(p.id, Number(p.m), Number(p.a)));
     if (p.action === 'rsvp') {
       const ev = CalendarApp.getEventById(String(p.id || ''));
       if (!ev) return json({ error: 'That invitation is no longer on your calendar.' });
@@ -1658,6 +1668,82 @@ function bridge(p) {
   } catch (err) {
     return json({ error: String(err.message || err).slice(0, 200) });
   }
+}
+
+/*
+ * The email reader in the app. Plain text only (nothing from the email can
+ * run in the app), quoted history trimmed, newest message last. Opening it
+ * in the app marks it read, like opening it in Gmail.
+ */
+function cleanBody(text) {
+  let t = String(text || '').replace(/\r/g, '');
+  const cuts = [/\n\s*On [^\n]{0,200}wrote:\s*\n/, /\n-{2,}\s*Original Message\s*-{2,}/i,
+    /\n_{5,}\s*\nFrom: /, /\nFrom: [^\n]+\n(Sent|Date): /];
+  cuts.forEach(re => { const m = t.search(re); if (m > 0) t = t.slice(0, m); });
+  t = t.split('\n').filter(l => !/^\s*>/.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return t.length > 12000 ? t.slice(0, 12000) + '\n…' : t;
+}
+
+function readThreadForApp(id, markRead) {
+  const th = GmailApp.getThreadById(String(id || ''));
+  if (!th) return { error: 'That email is no longer in Gmail.' };
+  const ctx = senderContext();
+  const msgs = th.getMessages();
+  const out = {
+    id: th.getId(), subject: th.getFirstMessageSubject() || '(no subject)', link: threadLink(th.getId()),
+    messages: msgs.slice(-15).map((m, i) => {
+      let atts = [];
+      try { atts = m.getAttachments({ includeInlineImages: false }).map((a, j) => ({ i: j, name: a.getName(), type: a.getContentType(), size: a.getSize() })); } catch (e) {}
+      return {
+        i: msgs.length - Math.min(msgs.length, 15) + i,
+        from: m.getFrom(), to: m.getTo(), cc: m.getCc(),
+        date: fmt(m.getDate(), 'EEE MMM d, h:mm a'),
+        mine: isMine(addrOf(m.getFrom()), ctx),
+        body: cleanBody(m.getPlainBody()),
+        attachments: atts
+      };
+    }),
+    older: Math.max(0, msgs.length - 15)
+  };
+  if (markRead && th.isUnread()) { try { th.markRead(); } catch (e) {} }
+  return out;
+}
+
+/*
+ * Reply from the app. Answers the last message someone else sent, from the
+ * address it was sent to when that address is one of your Gmail "Send mail
+ * as" aliases (so work replies go from work), otherwise from Gmail.
+ */
+function replyFromApp(id, body, all) {
+  const text = String(body || '').trim();
+  if (!text) return { error: 'Nothing to send.' };
+  if (text.length > 10000) return { error: 'That reply is too long for here — use Gmail.' };
+  const th = GmailApp.getThreadById(String(id || ''));
+  if (!th) return { error: 'That email is no longer in Gmail.' };
+  const ctx = senderContext();
+  const msgs = th.getMessages();
+  const target = msgs.slice().reverse().find(m => !isMine(addrOf(m.getFrom()), ctx)) || msgs[msgs.length - 1];
+  const opts = {};
+  try {
+    const aliases = GmailApp.getAliases().map(a => String(a).toLowerCase());
+    const rcpt = addrList((target.getTo() || '') + ',' + (target.getCc() || ''));
+    const from = rcpt.find(a => aliases.indexOf(a) !== -1);
+    if (from) opts.from = from;
+  } catch (e) {}
+  if (all) target.replyAll(text, opts); else target.reply(text, opts);
+  return { ok: true, from: opts.from || CFG.email, to: addrOf(target.getFrom()) };
+}
+
+/* one attachment, for the app to open — up to 3 MB */
+function attachmentForApp(id, mi, ai) {
+  const th = GmailApp.getThreadById(String(id || ''));
+  if (!th) return { error: 'That email is no longer in Gmail.' };
+  const m = th.getMessages()[mi];
+  if (!m) return { error: 'That message is gone.' };
+  const a = m.getAttachments({ includeInlineImages: false })[ai];
+  if (!a) return { error: 'That attachment is gone.' };
+  if (a.getSize() > 3 * 1024 * 1024) return { error: 'Too big to open here (over 3 MB) — use Open in Gmail.', tooBig: true };
+  return { name: a.getName(), type: a.getContentType(), data: Utilities.base64Encode(a.getBytes()) };
 }
 
 /* Gmail search for the app: newest 15 threads, subject, sender, a line, and a link */

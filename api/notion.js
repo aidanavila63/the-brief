@@ -190,6 +190,7 @@ const task = (p, subtaskProgress) => ({
   projectId: (((p.properties['Project link'] || {}).relation || [])[0] || {}).id || '',
   source: sel(p.properties.Source),
   link: (p.properties.Link || {}).url || '',
+  threadId: txt(p.properties.ThreadId),
   due: dat(p.properties.Due),
   priority: sel(p.properties.Priority),
   status: sel(p.properties.Status),
@@ -330,6 +331,29 @@ const ACTIONS = {
     if (query.length < 2) return { results: [] };
     if (spendLimited('mail-search', 200)) throw new Error('That is a lot of searches today — try again tomorrow');
     return engineCall({ action: 'searchmail', q: query.slice(0, 200) });
+  },
+
+  /* the email reader: open a thread, reply, archive, open an attachment */
+  async openThread({ id }) {
+    if (!/^[0-9a-f]{10,20}$/i.test(String(id || ''))) throw new Error('bad email id');
+    return engineCall({ action: 'thread', id: String(id) });
+  },
+
+  async replyThread({ id, body, all }) {
+    if (!/^[0-9a-f]{10,20}$/i.test(String(id || ''))) throw new Error('bad email id');
+    if (!String(body || '').trim()) throw new Error('nothing to send');
+    if (spendLimited('mail-reply', 60)) throw new Error('That is a lot of replies today — use Gmail');
+    return engineCall({ action: 'reply', id: String(id), body: String(body).slice(0, 10000), all: all ? 'yes' : 'no' });
+  },
+
+  async archiveThread({ id }) {
+    if (!/^[0-9a-f]{10,20}$/i.test(String(id || ''))) throw new Error('bad email id');
+    return engineCall({ action: 'archive', id: String(id) });
+  },
+
+  async attachment({ id, m, a }) {
+    if (!/^[0-9a-f]{10,20}$/i.test(String(id || ''))) throw new Error('bad email id');
+    return engineCall({ action: 'attachment', id: String(id), m: String(Number(m) || 0), a: String(Number(a) || 0) });
   },
 
   async rsvp({ id, reply }) {

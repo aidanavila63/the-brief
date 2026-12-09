@@ -258,6 +258,25 @@ main{padding-left:0;padding-right:0}
 .tabbar{left:50%;right:auto;width:720px;transform:translateX(-50%);-webkit-transform:translateX(-50%);border-left:1px solid var(--line);border-right:1px solid var(--line);border-radius:14px 14px 0 0}
 #toasts{left:50%;right:auto;width:696px;transform:translateX(-50%)}
 }
+/* the email reader */
+#mail{position:fixed;inset:0;z-index:45;background:var(--bg);display:none;flex-direction:column;padding-top:env(safe-area-inset-top)}
+#mail.on{display:flex}
+#mail .mhead{display:flex;align-items:center;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}
+#mail .mhead h2{flex:1;font-size:16px;font-weight:650;margin:0;line-height:1.3}
+#mail .mclose{border:none;background:var(--card2);color:var(--text);width:36px;height:36px;border-radius:18px;font-size:18px;flex:none}
+#mail .mbody{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:12px 16px 20px}
+#mail .msg{background:var(--card);border-radius:14px;padding:14px;margin-bottom:10px}
+#mail .msg.mine{background:var(--card2)}
+#mail .msg .who{font-size:14px;font-weight:650}
+#mail .msg .meta{font-size:12px;color:var(--faint);margin:2px 0 10px}
+#mail .msg .text{font-size:15px;line-height:1.5;white-space:pre-wrap;word-wrap:break-word;color:var(--text)}
+#mail .msg .text a{color:var(--accent)}
+#mail details.msg summary{list-style:none;cursor:pointer}
+#mail details.msg summary::-webkit-details-marker{display:none}
+#mail .att{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:10px 8px 0 0;font-size:13px;color:var(--text);background:none}
+#mail .mfoot{border-top:1px solid var(--line);padding:10px 16px calc(10px + env(safe-area-inset-bottom));background:var(--bg)}
+#mail textarea{min-height:90px}
+@media (min-width: 820px){ #mail .mhead,#mail .mbody,#mail .mfoot{max-width:720px;width:100%;margin:0 auto} }
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}}
 </style>
 </head>
@@ -279,6 +298,7 @@ main{padding-left:0;padding-right:0}
 <div id="updateBar" class="bar" style="display:none">A new version is ready &middot; <button onclick="location.reload()">Update</button></div>
 <main id="main"><div class="spin">Loading&hellip;</div></main>
 <div id="toasts" role="status" aria-live="polite"></div>
+<div id="mail" role="dialog" aria-modal="true" aria-label="Email"></div>
 <nav class="tabbar">
 <button data-tab="today" class="on">
 <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.2 5.2l1.4 1.4M17.4 17.4l1.4 1.4M18.8 5.2l-1.4 1.4M6.6 17.4l-1.4 1.4"/></svg><span class="badge"></span></span>
@@ -1002,6 +1022,139 @@ n ? navigator.setAppBadge(n).catch(function(){}) : navigator.clearAppBadge().cat
 }catch(e){}
 }
 
+/*
+ * The email reader. Any Gmail link in the app opens the email here instead
+ * of leaving for Safari: read the whole conversation, reply, archive, open
+ * attachments. "Open in Gmail" is still there for anything else.
+ */
+function threadIdFromLink(href){
+const h = String(href||'');
+let m = h.match(/thread-f:(\d+)/);
+if(m){ try{ return BigInt(m[1]).toString(16); }catch(e){ return ''; } }
+m = h.match(/#[a-z-]+\/([0-9a-f]{12,20})(?:$|[?\/])/i);
+return m ? m[1] : '';
+}
+let MAIL = null;
+function openMail(id, link){
+if(!id){ if(link) window.open(link, '_blank'); return; }
+MAIL = {id:id, link:link||'', loading:true, all:false, draft:''};
+drawMail();
+history.pushState({mail:id}, '');
+api('openThread', {id:id}).then(function(t){
+if(!MAIL || MAIL.id !== id) return;
+MAIL = Object.assign(MAIL, t, {loading:false});
+drawMail();
+}).catch(function(e){ if(MAIL && MAIL.id===id){ MAIL.loading=false; MAIL.error=e.message; drawMail(); } });
+}
+function closeMail(fromHistory){
+MAIL = null;
+const el = $('#mail'); el.classList.remove('on'); el.innerHTML = '';
+document.body.style.overflow = '';
+if(!fromHistory && history.state && history.state.mail) history.back();
+}
+window.addEventListener('popstate', function(){ if(MAIL) closeMail(true); });
+function linkify(text){
+return esc(text).replace(/(https?:\/\/[^\s<>"']{4,})/g, function(u){
+const clean = u.replace(/[).,;]+$/, ''), tail = u.slice(clean.length);
+return '<a href="'+clean+'" target="_blank" rel="noopener">'+clean+'</a>'+tail; });
+}
+function drawMail(){
+const el = $('#mail'); if(!MAIL){ el.classList.remove('on'); return; }
+document.body.style.overflow = 'hidden';
+const M = MAIL;
+const gmail = M.link || (M.id ? 'https://mail.google.com/mail/#all/'+M.id : '');
+let body;
+if(M.loading) body = '<div class="spin">Opening the email&hellip;</div>';
+else if(M.error) body = '<div class="card"><div class="empty">'+esc(M.error)+'</div></div>';
+else body = (M.older ? '<div class="meta" style="margin:0 0 10px">'+M.older+' earlier message'+(M.older>1?'s':'')+' &mdash; in Gmail</div>' : '')
++ (M.messages||[]).map(function(m, k, all){
+const last = k === all.length-1;
+const head = '<div class="who">'+esc(m.from)+'</div>'
++ '<div class="meta">'+esc(m.date)+(m.to?' &middot; to '+esc(m.to):'')+(m.cc?' &middot; cc '+esc(m.cc):'')+'</div>';
+const atts = (m.attachments||[]).map(function(a){ return '<button class="att" onclick="openAttachment('+m.i+','+a.i+')">&#128206; '+esc(a.name)
++ ' <span style="color:var(--faint)">'+Math.max(1, Math.round(a.size/1024))+' KB</span></button>'; }).join('');
+const inner = '<div class="text">'+linkify(m.body||'(no text)')+'</div>'+atts;
+return last
+? '<div class="msg'+(m.mine?' mine':'')+'">'+head+inner+'</div>'
+: '<details class="msg'+(m.mine?' mine':'')+'"><summary>'+head+'<div class="text" style="color:var(--dim)">'+esc((m.body||'').slice(0,90))+'&hellip;</div></summary>'+inner+'</details>';
+}).join('');
+const canAct = !M.loading && !M.error;
+el.innerHTML = '<div class="mhead"><button class="mclose" onclick="closeMail()" aria-label="Close">&times;</button>'
++ '<h2>'+esc(M.subject || (M.loading ? '' : 'Email'))+'</h2></div>'
++ '<div class="mbody" id="mailBody">'+body+'</div>'
++ '<div class="mfoot">'
++ (canAct && M.replying
+? '<textarea id="mreply" placeholder="Write a reply" oninput="MAIL.draft=this.value">'+esc(M.draft||'')+'</textarea>'
++ '<div class="pair"><button class="btn solid" id="msend" onclick="sendReply()">Send</button>'
++ '<label class="checkline" style="margin:0"><input type="checkbox" '+(M.all?'checked':'')+' onchange="MAIL.all=this.checked"> Reply all</label>'
++ '<button class="btn small" onclick="MAIL.replying=false;drawMail()">Cancel</button></div>'
+: '<div class="pair" style="margin-top:0;flex-wrap:wrap">'
++ (canAct ? '<button class="btn solid" onclick="MAIL.replying=true;drawMail();setTimeout(function(){var t=$(\'#mreply\');if(t)t.focus();},50)">Reply</button>'
++ '<button class="btn" onclick="archiveMail()">Archive</button>' : '')
++ (gmail ? '<a class="btn" href="'+safeUrl(gmail)+'" target="_blank" rel="noopener" data-external="1" style="text-decoration:none">Open in Gmail</a>' : '')
++ '</div>')
++ '</div>';
+el.classList.add('on');
+if(!M.loading && !M.replying){ const b = $('#mailBody'); if(b) b.scrollTop = b.scrollHeight; }
+}
+async function sendReply(){
+if(!MAIL) return;
+const text = (($('#mreply')||{}).value || '').trim();
+if(!text) return;
+const btn = $('#msend'); if(btn){ btn.disabled = true; btn.textContent = 'Sending…'; }
+try{
+const r = await api('replyThread', {id:MAIL.id, body:text, all:!!MAIL.all});
+toast('Sent to ' + (r.to||'them') + (r.from ? ' from ' + r.from : ''));
+MAIL.replying = false; MAIL.draft = '';
+const id = MAIL.id;
+api('openThread', {id:id}).then(function(t){ if(MAIL && MAIL.id===id){ MAIL = Object.assign(MAIL, t); drawMail(); } }).catch(function(){});
+drawMail();
+}catch(e){ oops(e.message); if(btn){ btn.disabled = false; btn.textContent = 'Send'; } }
+}
+async function archiveMail(){
+if(!MAIL) return;
+const id = MAIL.id;
+try{ await api('archiveThread', {id:id}); toast('Archived'); closeMail(); }
+catch(e){ oops(e.message); }
+}
+/*
+ * Attachments: photos open in the viewer; anything else is handed to the
+ * phone's share sheet (Quick Look, Files, Books…) once it has downloaded —
+ * iPhone needs a fresh tap for that, so the toast carries an Open button.
+ */
+async function openAttachment(mi, ai){
+if(!MAIL) return;
+toast('Downloading attachment…');
+let r;
+try{ r = await api('attachment', {id:MAIL.id, m:mi, a:ai}); }
+catch(e){ oops(e.message); return; }
+const bytes = Uint8Array.from(atob(r.data), function(c){ return c.charCodeAt(0); });
+const type = r.type || 'application/octet-stream';
+const blob = new Blob([bytes], {type:type});
+const url = URL.createObjectURL(blob);
+if(/^image\//.test(type)){ openLightbox(url); return; }
+let file = null;
+try{ file = new File([blob], r.name || 'attachment', {type:type}); }catch(e){}
+const show = function(){
+if(file && navigator.canShare && navigator.canShare({files:[file]})){
+navigator.share({files:[file], title:r.name}).catch(function(){});
+} else {
+const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.download = r.name || 'attachment';
+document.body.appendChild(a); a.click(); a.remove();
+}
+};
+toast('Ready: ' + (r.name || 'attachment'), {action:{label:'Open', fn:show}});
+}
+/* every Gmail link in the app opens the reader instead */
+document.addEventListener('click', function(e){
+const a = e.target.closest && e.target.closest('a[href*="mail.google.com"]');
+if(!a || a.dataset.external || e.metaKey || e.ctrlKey) return;
+const id = threadIdFromLink(a.getAttribute('href'));
+if(!id) return;
+e.preventDefault();
+openMail(id, a.getAttribute('href'));
+}, true);
+
 /* the reply templates on coverage rows: copied, ready to paste into the email */
 function copyReply(e){
 const text = e.currentTarget.dataset.val;
@@ -1310,7 +1463,7 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + '</div>';
 }
 
-const WHATS_NEW = {id:'2026-12-r6', items:[
+const WHATS_NEW = {id:'2026-12-r8', items:[
 'Free brief: built by rules, no AI credit needed. AI is optional in Settings.',
 'Inbox sorting now runs every hour. Settings \u2192 Email sorting.',
 'Must know: Seen, Tomorrow and Mute sender. Swipe right for Seen, left for Tomorrow.',
@@ -1319,7 +1472,8 @@ const WHATS_NEW = {id:'2026-12-r6', items:[
 'Works offline: taps are saved and sent when you\'re back online. Pull down to refresh.',
 'Light theme, or match your phone: Settings \u2192 Appearance.',
 'Accept or decline invitations, and add meetings found in email, right on Today.',
-'Star up to three tasks for Today\'s focus. Search your Gmail from Database.'
+'Star up to three tasks for Today\'s focus. Search your Gmail from Database.',
+'Tap any email to read it right here \u2014 reply, archive or open attachments without leaving the app.'
 ]};
 function whatsNewCard(){
 try{ if(localStorage.getItem('seen:whatsnew')===WHATS_NEW.id) return ''; }catch(e){ return ''; }
@@ -1460,7 +1614,7 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + (c.settled ? '' : '<div class="acts-mini">'
 + '<button data-val="Approved \u2014 thanks for arranging the coverage." onclick="copyReply(event)">Copy &ldquo;Approved&rdquo;</button>'
 + '<button data-val="I can cover this shift." onclick="copyReply(event)">Copy &ldquo;I can cover&rdquo;</button>'
-+ (c.link ? '<button data-link="'+safeUrl(c.link)+'" onclick="window.open(this.dataset.link,\'_blank\')">Open email</button>' : '')
++ (c.link ? '<button data-link="'+safeUrl(c.link)+'" onclick="openMail(threadIdFromLink(this.dataset.link), this.dataset.link)">Open email</button>' : '')
 + '</div>')
 + '</span>' + copyBtn(c.link) + '</div>'; }).join(''), '', 'shield')
 : '';
