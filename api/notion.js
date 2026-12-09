@@ -383,6 +383,31 @@ const ACTIONS = {
     return { focus: list };
   },
 
+  /*
+   * For Siri ("Brief me"): the day in a few spoken sentences, as {text}.
+   * A Shortcut gets this and passes it to Speak Text.
+   */
+  async speak() {
+    const [sum, t] = await Promise.all([ACTIONS.summary(), ACTIONS.today({})]);
+    const P = (t && !t.stale && t.payload) || {};
+    const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+    const bits = [];
+    bits.push(/^Nothing/.test(sum.next) ? 'Nothing else is booked today.' : 'Next: ' + sum.next.replace(/^(\d{1,2}):(\d{2})/, (m, h, mm) => {
+      const H = Number(h), ap = H >= 12 ? 'pm' : 'am', h12 = H % 12 || 12;
+      return mm === '00' ? h12 + ' ' + ap : h12 + ':' + mm + ' ' + ap;
+    }) + '.');
+    const must = (P.mustKnow || []).slice(0, 3).map(i => i.title).filter(Boolean);
+    if (sum.mustKnow) bits.push(plural(sum.mustKnow, 'email needs you', 'emails need you') + (must.length ? ': ' + must.join('; ') + '.' : '.'));
+    else bits.push('No email needs you.');
+    if (sum.coverageOpen) bits.push(plural(sum.coverageOpen, 'coverage request is', 'coverage requests are') + ' still open.');
+    if ((P.hiring || []).length) bits.push('There is hiring mail: ' + P.hiring[0].subject + '.');
+    if (sum.openTasks) bits.push(plural(sum.openTasks, 'open task', 'open tasks') + '.');
+    if (sum.habitsLeft && sum.habitsLeft.length) bits.push('Habits left: ' + sum.habitsLeft.join(', ') + '.');
+    if (sum.payday) bits.push(sum.payday);
+    if (P.weatherNudge) bits.push(P.weatherNudge);
+    return { text: bits.join(' '), summary: sum };
+  },
+
   /* ---------- attention: Seen, Snooze, Mute, Always show ---------- */
 
   async ack({ id, threadId }) {

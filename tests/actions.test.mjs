@@ -175,5 +175,12 @@ ok(engineCalls[engineCalls.length - 1].all === 'yes' && engineCalls[engineCalls.
 let empty = false; try { await ACTIONS.replyThread({ id: '19a2b3c4d5e6f708', body: ' ' }); } catch (e) { empty = true; }
 ok(empty, 'an empty reply is never sent');
 
+/* Siri */
+const today0 = add(DB.today, { Name: { title: [{ text: { content: torontoDate() } }] }, Day: { date: { start: torontoDate() } },
+  Payload: { rich_text: [{ text: { content: JSON.stringify({ events: [{ title: 'Meeting at Theo', start: '23:58', end: '23:59' }], mustKnow: [{ title: 'Relief list' }, { title: 'Quest 2 training' }], coverage: [{ settled: false }], hiring: [] }) } }] } });
+const sp = await ACTIONS.speak();
+ok(/Next: 11:58 pm Meeting at Theo\./.test(sp.text), 'Siri hears the next event: ' + sp.text);
+ok(/2 emails need you: Relief list; Quest 2 training\./.test(sp.text) && /1 coverage request is still open\./.test(sp.text), 'Siri hears what needs you');
+
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

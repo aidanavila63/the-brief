@@ -54,6 +54,9 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 ## 8 Dec 2026 — engine link check
 - Bridge `ping` + `ENGINE_VERSION` in Code.gs; Settings → Engine status shows "Engine link: connected · <version>" or the reason it is not (most often: web app not redeployed). Bump ENGINE_VERSION with each engine change.
 
+## 8 Dec 2026 — Siri
+- `speak` action returns the day as a few spoken sentences ({text}). SIRI.md: four Shortcuts — "Brief me" (speak), "Add to Brief" (addTask), "Log habit" (logHabitByName), "Note to Brief" (appendNote) — plus Forward to Brief by voice with no setup.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.
