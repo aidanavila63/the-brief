@@ -48,6 +48,9 @@ const CFG = {
   }
 };
 
+/* bump when the engine changes, so Settings can show the app is talking to the new one */
+const ENGINE_VERSION = '2026-12-08.r8';
+
 const PROP = PropertiesService.getScriptProperties();
 const NOTION_TOKEN = () => PROP.getProperty('NOTION_TOKEN');
 const ANTHROPIC_KEY = () => PROP.getProperty('ANTHROPIC_KEY');
@@ -1634,6 +1637,7 @@ function doGet(e) {
 function bridge(p) {
   const json = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
   try {
+    if (p.action === 'ping') return json({ ok: true, version: ENGINE_VERSION, at: fmt(new Date(), 'yyyy-MM-dd HH:mm') });
     if (p.action === 'searchmail') return json({ results: searchMail(p.q) });
     if (p.action === 'thread') return json(readThreadForApp(p.id, p.markread !== 'no'));
     if (p.action === 'reply') return json(replyFromApp(p.id, p.body, p.all === 'yes'));

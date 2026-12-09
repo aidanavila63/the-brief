@@ -326,6 +326,11 @@ const ACTIONS = {
 
   /* ---------- things only the engine can do ---------- */
 
+  async enginePing() {
+    try { return await engineCall({ action: 'ping' }); }
+    catch (e) { return { ok: false, error: String(e.message || e) }; }
+  },
+
   async searchMail({ q }) {
     const query = String(q || '').trim();
     if (query.length < 2) return { results: [] };

@@ -457,5 +457,8 @@ const mustKnowLinks = ((payload.mustKnow || [])).map(i => i.threadId).filter(Boo
 ok(mustKnowLinks.length === (payload.mustKnow || []).length, 'every Must-know item carries the thread id the reader needs');
 ok((payload.coverage || []).every(c => c.threadId), 'coverage items carry thread ids');
 
+run('bridge: ping', () => { rd = B({ action: 'ping' }); });
+ok(rd.ok && /^2026-/.test(rd.version), 'engine answers the connection check');
+
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

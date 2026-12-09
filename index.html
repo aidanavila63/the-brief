@@ -2722,8 +2722,19 @@ const cap = capRow && capRow.number != null ? capRow.number : 5;
 return row('AI this month', '$' + (thisMonth ? Number(spend.number||0) : 0).toFixed(2) + ' of $' + Number(cap).toFixed(2) + ' cap');
 })()
 + '</div>'
++ '<div class="statusgrid" id="enginePing">' + engineLine() + '</div>'
 + (ageH!==null && ageH>14 ? '<div class="meta" style="margin-top:10px;color:var(--alert)">No brief in over 14 hours \u2014 open Apps Script, check Executions, then run setUpTriggers.</div>' : '')
 + '</div>';
+}
+
+/* can the app reach the engine? (reader, search, invitations need it) */
+let PING = null;
+function engineLine(){
+if(PING===null){ PING = 'checking'; api('enginePing').then(function(r){ PING = r; const el = $('#enginePing'); if(el) el.innerHTML = engineLine(); }).catch(function(e){ PING = {ok:false, error:e.message}; }); }
+if(PING==='checking') return '<b>Engine link</b><span>checking&hellip;</span>';
+return PING.ok
+? '<b>Engine link</b><span>connected &middot; '+esc(PING.version||'')+'</span>'
+: '<b>Engine link</b><span class="bad">'+esc(PING.error||'not reachable')+'</span>';
 }
 
 function viewSettings(){

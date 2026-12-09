@@ -51,6 +51,9 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - App: reader sheet with Reply / Reply all, Archive, attachments (photos in the viewer, other files to the iPhone share sheet — needs a fresh tap, so the toast carries Open), Open in Gmail. Email text is shown as plain text, never as HTML.
 - Coverage items now carry `threadId`; tasks return `threadId`.
 
+## 8 Dec 2026 — engine link check
+- Bridge `ping` + `ENGINE_VERSION` in Code.gs; Settings → Engine status shows "Engine link: connected · <version>" or the reason it is not (most often: web app not redeployed). Bump ENGINE_VERSION with each engine change.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.
