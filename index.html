@@ -553,7 +553,8 @@ const TODAY_SECTIONS = [
 {key:'projects', label:'Projects'},
 {key:'waiting', label:'Waiting on'},
 {key:'goodToSee', label:'Good to see'},
-{key:'habits', label:'Habits'}
+{key:'habits', label:'Habits'},
+{key:'week', label:'This week'}
 ];
 function getSectionPrefs(){
 try{
@@ -1008,7 +1009,7 @@ el.textContent = new Date().toLocaleDateString(undefined,{weekday:'long', day:'n
 + ' \u00b7 updated ' + UPDATED_AT.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
 }
 function refreshAll(){
-DAY = null; WX = null; HIST = null; CONF = null; TOMORROW = null; MR = null;
+DAY = null; WX = null; HIST = null; CONF = null; TOMORROW = null; MR = null; WEEK = null;
 api('bootstrap').then(function(d){ D = d; BOOTED_DATE = d.date; cacheSave('boot', d); showOffline(null); stampUpdated(); render(); })
 .catch(function(e){ oops(e.message); });
 }
@@ -1035,9 +1036,9 @@ m = h.match(/#[a-z-]+\/([0-9a-f]{12,20})(?:$|[?\/])/i);
 return m ? m[1] : '';
 }
 let MAIL = null;
-function openMail(id, link){
+function openMail(id, link, prefill){
 if(!id){ if(link) window.open(link, '_blank'); return; }
-MAIL = {id:id, link:link||'', loading:true, all:false, draft:''};
+MAIL = {id:id, link:link||'', loading:true, all:false, draft:prefill||'', replying:!!prefill};
 drawMail();
 history.pushState({mail:id}, '');
 api('openThread', {id:id}).then(function(t){
@@ -1090,7 +1091,9 @@ el.innerHTML = '<div class="mhead"><button class="mclose" onclick="closeMail()" 
 + '<button class="btn small" onclick="MAIL.replying=false;drawMail()">Cancel</button></div>'
 : '<div class="pair" style="margin-top:0;flex-wrap:wrap">'
 + (canAct ? '<button class="btn solid" onclick="MAIL.replying=true;drawMail();setTimeout(function(){var t=$(\'#mreply\');if(t)t.focus();},50)">Reply</button>'
-+ '<button class="btn" onclick="archiveMail()">Archive</button>' : '')
++ '<button class="btn" onclick="archiveMail()">Archive</button>'
++ '<button class="btn" onclick="mailToTask()">Make task</button>'
++ '<button class="btn" onclick="muteFromMail()">Mute sender</button>' : '')
 + (gmail ? '<a class="btn" href="'+safeUrl(gmail)+'" target="_blank" rel="noopener" data-external="1" style="text-decoration:none">Open in Gmail</a>' : '')
 + '</div>')
 + '</div>';
@@ -1110,6 +1113,26 @@ const id = MAIL.id;
 api('openThread', {id:id}).then(function(t){ if(MAIL && MAIL.id===id){ MAIL = Object.assign(MAIL, t); drawMail(); } }).catch(function(){});
 drawMail();
 }catch(e){ oops(e.message); if(btn){ btn.disabled = false; btn.textContent = 'Send'; } }
+}
+async function mailToTask(){
+if(!MAIL || !MAIL.subject) return;
+const name = String(MAIL.subject).replace(/^\s*((re|fwd?|fw)\s*:\s*)+/i, '').trim().slice(0, 190);
+try{
+await api('addTask', {name:name, link:MAIL.link || '', threadId:MAIL.id});
+toast('Task added: ' + name);
+refreshQuietly();
+}catch(e){ oops(e.message); }
+}
+async function muteFromMail(){
+if(!MAIL || !MAIL.messages) return;
+const theirs = MAIL.messages.slice().reverse().filter(function(m){ return !m.mine; })[0];
+if(!theirs) return;
+const m = String(theirs.from).match(/<([^>]+)>/);
+const who = (m ? m[1] : theirs.from).trim().toLowerCase();
+try{
+await api('muteSender', {sender:who});
+toast('Muted ' + who + ' \u2014 their mail will be filed away', {undo:function(){ api('unmuteSender', {sender:who}).catch(oops); }});
+}catch(e){ oops(e.message); }
 }
 async function archiveMail(){
 if(!MAIL) return;
@@ -1154,6 +1177,12 @@ if(!id) return;
 e.preventDefault();
 openMail(id, a.getAttribute('href'));
 }, true);
+
+/* a ready reply, opened in the reader so it can be changed before Send */
+function replyWith(e){
+const b = e.currentTarget, link = b.dataset.link || '', id = threadIdFromLink(link);
+if(id) openMail(id, link, b.dataset.val); else copyReply(e);
+}
 
 /* the reply templates on coverage rows: copied, ready to paste into the email */
 function copyReply(e){
@@ -1463,7 +1492,7 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + '</div>';
 }
 
-const WHATS_NEW = {id:'2026-12-r8', items:[
+const WHATS_NEW = {id:'2026-12-r9', items:[
 'Free brief: built by rules, no AI credit needed. AI is optional in Settings.',
 'Inbox sorting now runs every hour. Settings \u2192 Email sorting.',
 'Must know: Seen, Tomorrow and Mute sender. Swipe right for Seen, left for Tomorrow.',
@@ -1473,7 +1502,8 @@ const WHATS_NEW = {id:'2026-12-r8', items:[
 'Light theme, or match your phone: Settings \u2192 Appearance.',
 'Accept or decline invitations, and add meetings found in email, right on Today.',
 'Star up to three tasks for Today\'s focus. Search your Gmail from Database.',
-'Tap any email to read it right here \u2014 reply, archive or open attachments without leaving the app.'
+'Tap any email to read it right here \u2014 reply, archive or open attachments without leaving the app.',
+'This week on Today: your live calendar. Add events and shifts; shift hours add up toward payday.'
 ]};
 function whatsNewCard(){
 try{ if(localStorage.getItem('seen:whatsnew')===WHATS_NEW.id) return ''; }catch(e){ return ''; }
@@ -1482,6 +1512,62 @@ return '<div class="card whatsnew">' + labelIco("What's new", 'bell')
 + '<div class="pair"><button class="btn small" onclick="dismissWhatsNew()">Got it</button></div></div>';
 }
 function dismissWhatsNew(){ try{ localStorage.setItem('seen:whatsnew', WHATS_NEW.id); }catch(e){} render(); }
+
+/* the next seven days from the live calendar, with shift hours */
+let WEEK = null, WEEK_AT = 0, WEEK_LOADING = false, ADDING_EVENT = false;
+function loadWeek(force){
+if(WEEK_LOADING || (!force && WEEK && Date.now() - WEEK_AT < 15*60*1000)) return;
+WEEK_LOADING = true;
+api('week', {days:7}).then(function(w){ WEEK = w; WEEK_AT = Date.now(); WEEK_LOADING = false; if(TAB==='today') render(); })
+.catch(function(e){ WEEK = {error:e.message}; WEEK_AT = Date.now(); WEEK_LOADING = false; if(TAB==='today') render(); });
+}
+function weekCard(){
+loadWeek();
+const tIso = localIso();
+let body;
+if(!WEEK) body = '<div class="spin">Reading your calendar&hellip;</div>';
+else if(WEEK.error) body = '<div class="empty" style="font-size:13px">'+esc(WEEK.error)+'</div>';
+else {
+const evs = (WEEK.events||[]).filter(function(e){ return e.date && e.date > tIso; });
+const byDay = {};
+evs.forEach(function(e){ (byDay[e.date] = byDay[e.date] || {day:e.day, list:[]}).list.push(e); });
+body = Object.keys(byDay).sort().map(function(d){
+return '<div class="grouphead">'+esc(byDay[d].day)+'</div>' + byDay[d].list.map(function(e){
+return '<div class="row"><span class="txt" style="font-size:14.5px">'
++ (e.allDay ? '' : '<span style="color:var(--dim)">'+esc(e.startLabel)+(e.endLabel?'&ndash;'+esc(e.endLabel):'')+'</span> &nbsp;')
++ esc(e.title) + (e.shift?'<span class="pill warm">shift</span>':'') + (e.where?'<span class="sub">'+esc(e.where)+'</span>':'') + '</span></div>'; }).join('');
+}).join('') || '<div class="empty" style="font-size:13px">Nothing booked in the next week.</div>';
+}
+const h = WEEK && WEEK.hours ? WEEK.hours : null;
+const meta = h && h.period && h.period.shifts
+? h.period.hours + ' h since ' + h.period.since + (h.period.estPay ? ' \u00b7 about $' + h.period.estPay : '') + ' \u00b7 payday ' + h.period.payday
+: (h && h.next7 && h.next7.shifts ? h.next7.hours + ' h of shifts this week' : 'Live from your calendar');
+return '<div class="card">' + labelIco('This week', 'clock', meta)
++ '<div style="height:6px"></div>' + body
++ (ADDING_EVENT ? addEventForm() : '<div class="pair"><button class="btn small" onclick="ADDING_EVENT=true;render()">+ Event</button><button class="btn small" onclick="ADDING_EVENT=\'shift\';render()">+ Shift</button></div>')
++ '</div>';
+}
+function addEventForm(){
+const shift = ADDING_EVENT === 'shift';
+return '<div style="height:10px"></div>'
++ '<input id="evt" placeholder="'+(shift?'Where (e.g. EO, Alderwood)':'What is it?')+'">'
++ '<div class="pair"><input id="evd" type="date" value="'+localIso()+'"></div>'
++ '<div class="pair"><input id="evs" type="time" value="'+(shift?'09:00':'')+'" aria-label="Start"><input id="eve" type="time" value="'+(shift?'17:00':'')+'" aria-label="End"></div>'
++ '<div class="pair"><button class="btn solid" id="evadd" onclick="addEventNow()">'+(shift?'Add shift':'Add event')+'</button>'
++ '<button class="btn small" onclick="ADDING_EVENT=false;render()">Cancel</button></div>'
++ '<div class="meta">'+(shift?'Shifts count toward your hours. Leave both times empty for an all-day event.':'Leave both times empty for an all-day event.')+'</div>';
+}
+async function addEventNow(){
+const shift = ADDING_EVENT === 'shift';
+const title = ($('#evt').value||'').trim(), date = $('#evd').value, start = $('#evs').value, end = $('#eve').value;
+if(!date || (!title && !shift)){ oops('Needs a ' + (date ? 'title' : 'date')); return; }
+const b = $('#evadd'); if(b){ b.disabled = true; b.textContent = 'Adding…'; }
+try{
+const r = await api('addEvent', {title:title, date:date, start:start, end:end, allDay:!start, shift:shift});
+toast((shift ? 'Shift added' : 'Added') + (r.hours ? ' \u2014 ' + r.hours + ' h' : ''));
+ADDING_EVENT = false; loadWeek(true);
+}catch(e){ oops(e.message); if(b){ b.disabled = false; b.textContent = shift ? 'Add shift' : 'Add event'; } }
+}
 
 /* after 6pm, once the evening brief has written tomorrow, a small look ahead */
 let TOMORROW = null, TOMORROW_LOADING = false;
@@ -1612,8 +1698,8 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + '<span class="pill '+(c.settled?'':'warm')+'">'+(c.settled?'settled':'open')+'</span>'
 + '<span class="sub">'+esc(c.line||c.title||'')+'</span>'
 + (c.settled ? '' : '<div class="acts-mini">'
-+ '<button data-val="Approved \u2014 thanks for arranging the coverage." onclick="copyReply(event)">Copy &ldquo;Approved&rdquo;</button>'
-+ '<button data-val="I can cover this shift." onclick="copyReply(event)">Copy &ldquo;I can cover&rdquo;</button>'
++ '<button data-val="Approved \u2014 thanks for arranging the coverage." data-link="'+safeUrl(c.link||'')+'" onclick="replyWith(event)">Reply &ldquo;Approved&rdquo;</button>'
++ '<button data-val="I can cover this shift." data-link="'+safeUrl(c.link||'')+'" onclick="replyWith(event)">Reply &ldquo;I can cover&rdquo;</button>'
 + (c.link ? '<button data-link="'+safeUrl(c.link)+'" onclick="openMail(threadIdFromLink(this.dataset.link), this.dataset.link)">Open email</button>' : '')
 + '</div>')
 + '</span>' + copyBtn(c.link) + '</div>'; }).join(''), '', 'shield')
@@ -1666,6 +1752,7 @@ return '<div class="row"><span class="txt" style="font-size:15px">'
 + copyBtn(w.link)
 + '</div>'; }).join(''), '', 'clock'),
 goodToSee: sect('Good to see', null, itemRows(P.goodToSee), '', 'eye'),
+week: weekCard(),
 habits: '<div class="card"><div class="label label-ico"><svg viewBox="0 0 24 24">'+ICONS.check+'</svg><span>Habits</span></div>'
 + '<div class="meta">'+done+' of '+total+' today</div>'
 + '<div style="height:8px"></div>' + habitRows() + '</div>'
@@ -2240,6 +2327,7 @@ box.className = 'draftbox';
 box.innerHTML = '<div class="sub draft-text" style="white-space:pre-wrap;color:var(--text)">'+esc(text)+'</div>'
 + '<div style="height:6px"></div>'
 + '<button class="pill pribtn quiet draft-copy-btn" data-val="'+esc(text)+'" onclick="copyPlainClick(event)">Copy</button>'
++ (function(){ const a = row.querySelector('a[href*="mail.google.com"]'); return a ? '<button class="pill pribtn quiet draft-send-btn" data-val="'+esc(text)+'" data-link="'+esc(a.getAttribute('href'))+'" onclick="replyWith(event)">Send from here</button>' : ''; })()
 + '<button class="pill pribtn quiet draft-polish-btn" data-who="'+esc(who||'')+'" data-subj="'+esc(subj||'')+'" data-days="'+esc(days||'')+'" onclick="polishDraftClick(event)">Polish with AI</button>';
 row.parentNode.insertBefore(box, row.nextSibling);
 }
@@ -2261,6 +2349,8 @@ const textEl = box.querySelector('.draft-text');
 if(textEl) textEl.textContent = r.text;
 const copyEl = box.querySelector('.draft-copy-btn');
 if(copyEl) copyEl.setAttribute('data-val', r.text);
+const sendEl = box.querySelector('.draft-send-btn');
+if(sendEl) sendEl.setAttribute('data-val', r.text);
 if(r.cost){
 const costSpan = document.createElement('span');
 costSpan.className = 'meta';
@@ -2566,6 +2656,8 @@ quiet_evening:'Quiet evenings',
 ai_work_text:'Send work email text to the AI',
 outdoor_words:'Outdoor words (weather heads-up)',
 habit_nudge:'Evening habit nudge',
+shift_words:'Words that mark a shift on your calendar',
+hourly_rate:'Hourly rate (for estimated pay)',
 habit_nudge_time:'Habit nudge at'
 };
 
@@ -2633,8 +2725,6 @@ return '<div class="setrow"><div class="setrow-label">'+esc(label)
 }
 
 const SETTING_GROUPS = [
-{ label:'Payday', icon:'<circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c0-1.4-1.3-2.5-3-2.5s-3 1-3 2.3c0 3 6 1.3 6 4.2 0 1.3-1.3 2.5-3 2.5s-3-1-3-2.5"/>',
-  keys:['payday_anchor','payday_interval_days'] },
 { label:'Email sorting', icon:ICONS.inbox,
   keys:['sort_mode','sort_every_hours','brief_labels'],
   meta:'Sorting files bulk mail into Db/ labels and archives what you never need. Nothing is deleted \u2014 every move can be undone from Apps Script with undoSortLabel.' },
@@ -2649,6 +2739,9 @@ const SETTING_GROUPS = [
   meta:'Saving a time here reschedules the engine automatically, if it\'s been connected to Apps Script \u2014 otherwise re-run setUpTriggers by hand. Each Save button will say which happened.' },
 { label:'Tasks', icon:ICONS.list,
   keys:['task_sort','task_archive_days'] },
+{ label:'Shifts and pay', icon:ICONS.money,
+  keys:['shift_words','hourly_rate','payday_anchor','payday_interval_days'],
+  meta:'Calendar events with a shift word count toward your hours. Add shifts from Today \u2192 This week.' },
 { label:'Habits', icon:ICONS.check,
   keys:['habit_nudge','habit_nudge_time'] },
 { label:'Timing', icon:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',

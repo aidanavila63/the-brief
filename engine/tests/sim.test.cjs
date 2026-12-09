@@ -185,7 +185,9 @@ const CalendarApp = {
   getAllCalendars: () => [{ getName: () => 'Main', getId: () => 'primary',
     getEvents: (a, b) => EVENTS.filter(e => e.getStartTime() < b && e.getEndTime() > a) }],
   getEventById: id => EVENTS.find(e => e.getId() === id) || null,
-  getDefaultCalendar: () => ({ createEvent: (t, s, e) => ev(t, s, e) })
+  getDefaultCalendar: () => ({
+    createEvent: (t, s, e, o) => { const x = ev(t, s, e); EVENTS.push(x); return x; },
+    createAllDayEvent: (t, d, o) => { const s0 = new Date(d); s0.setHours(0, 0, 0, 0); const x = ev(t, s0, new Date(s0.getTime() + 86400000), true); EVENTS.push(x); return x; } })
 };
 
 /* ---------- everything else ---------- */
@@ -411,7 +413,7 @@ ok(br && br.html !== undefined, 'an email link cannot reach the bridge');
 /* 10. bills before payday */
 setSetting('payday_anchor', '');
 const anchorRow = Object.values(pages).find(p => txtOf(p.properties.Name) === 'payday_anchor');
-anchorRow.properties['Date value'] = { date: { start: '2026-12-03' } };
+anchorRow.properties['Date value'] = { date: { start: new Date(Date.now() - 5 * 86400000).toLocaleDateString('en-CA', { timeZone: 'America/Toronto' }) } };
 anchorRow.properties['Number value'] = { number: null };
 pageOf(S, { Name: { title: [{ text: { content: 'payday_interval_days' } }] }, 'Number value': { number: 14 } });
 E.resetSettings();
@@ -459,6 +461,24 @@ ok((payload.coverage || []).every(c => c.threadId), 'coverage items carry thread
 
 run('bridge: ping', () => { rd = B({ action: 'ping' }); });
 ok(rd.ok && /^2026-/.test(rd.version), 'engine answers the connection check');
+
+/* 13. shifts, hours, the week, adding events */
+const tor = d => d.toLocaleDateString('en-CA', { timeZone: 'America/Toronto' });
+const yIso = tor(new Date(Date.now() - 86400000)), tIso = tor(new Date(Date.now() + 86400000));
+let ae;
+run('add a shift yesterday', () => { ae = B({ action: 'addevent', title: 'Shift — EO', date: yIso, start: '09:00', end: '17:30' }); });
+ok(ae.ok && ae.hours === 8.5, 'shift added with its hours: ' + ae.hours);
+run('add an overnight shift tomorrow', () => { ae = B({ action: 'addevent', title: 'Shift — Alderwood', date: tIso, start: '22:00', end: '06:00' }); });
+ok(ae.ok && ae.hours === 8, 'overnight shift ends the next morning: ' + ae.hours);
+run('add an all-day event', () => { ae = B({ action: 'addevent', title: 'Bronze recruitment', date: tIso, allday: 'yes' }); });
+ok(ae.ok, 'all-day event added');
+run('bad add refused', () => { ae = B({ action: 'addevent', title: 'x', date: 'soon' }); });
+ok(/date/.test(ae.error || ''), 'a missing date is refused');
+let wkv;
+run('week view', () => { wkv = B({ action: 'week', days: '7' }); });
+ok(wkv.events && wkv.events.some(e => /Alderwood/.test(e.title) && e.shift) && wkv.events.every(e => e.date), 'week lists shifts with dates');
+ok(wkv.hours && wkv.hours.next7 && wkv.hours.next7.hours >= 8, 'hours ahead counted: ' + JSON.stringify(wkv.hours));
+ok(wkv.hours.period && wkv.hours.period.hours >= 8.5, 'hours since last payday counted: ' + JSON.stringify(wkv.hours.period));
 
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

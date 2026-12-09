@@ -57,6 +57,12 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 ## 8 Dec 2026 — Siri
 - `speak` action returns the day as a few spoken sentences ({text}). SIRI.md: four Shortcuts — "Brief me" (speak), "Add to Brief" (addTask), "Log habit" (logHabitByName), "Note to Brief" (appendNote) — plus Forward to Brief by voice with no setup.
 
+## 8 Dec 2026 — round 9
+- Shifts and hours: calendar events whose title has a `shift_words` word count as shifts; hours since the last payday (from the payday settings), the next 7 days, and estimated pay when `hourly_rate` is set. Shown on the payday line, in the weekly review, in Siri's "Brief me", and on Today → This week.
+- Today → This week: the live calendar for 7 days (bridge `week`, cached 15 min) with + Event and + Shift (bridge `addevent`; overnight shifts end the next day; "Shift — <site>" titles).
+- Reader: Make task (keeps the thread), Mute sender; coverage "Reply 'Approved' / 'I can cover'" and the Waiting-on draft's "Send from here" open the reader with the reply filled in. A follow-up on a thread you started goes to the people you wrote to.
+- ENGINE_VERSION 2026-12-08.r9.
+
 ## Lessons
 - web-push 4 has no default export: `import * as m from 'web-push'`, use `m.default` if it has `sendNotification`, else `m`.
 - Vercel treats files starting with `_` in `api/` as helpers, not routes.

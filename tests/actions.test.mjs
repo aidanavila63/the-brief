@@ -182,5 +182,13 @@ const sp = await ACTIONS.speak();
 ok(/Next: 11:58 pm Meeting at Theo\./.test(sp.text), 'Siri hears the next event: ' + sp.text);
 ok(/2 emails need you: Relief list; Quest 2 training\./.test(sp.text) && /1 coverage request is still open\./.test(sp.text), 'Siri hears what needs you');
 
+/* calendar + email tasks */
+await ACTIONS.addEvent({ title: 'EO', date: '2026-12-12', start: '09:00', end: '17:00', shift: true });
+ok(engineCalls[engineCalls.length - 1].title === 'Shift — EO' && engineCalls[engineCalls.length - 1].action === 'addevent', 'a shift is named so it counts');
+let nodate = false; try { await ACTIONS.addEvent({ title: 'x' }); } catch (e) { nodate = true; }
+ok(nodate, 'events need a date');
+const et = await ACTIONS.addTask({ name: 'Send availability', link: 'https://mail.google.com/x', threadId: '19a2b3c4d5e6f708' });
+ok(pages[bare(et.id)].properties.ThreadId && pages[bare(et.id)].properties.Source.select.name === 'Email', 'task from an email keeps its thread');
+
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

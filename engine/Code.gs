@@ -49,7 +49,7 @@ const CFG = {
 };
 
 /* bump when the engine changes, so Settings can show the app is talking to the new one */
-const ENGINE_VERSION = '2026-12-08.r8';
+const ENGINE_VERSION = '2026-12-08.r9';
 
 const PROP = PropertiesService.getScriptProperties();
 const NOTION_TOKEN = () => PROP.getProperty('NOTION_TOKEN');
@@ -251,6 +251,11 @@ function runBrief(mode) {
   data.weatherNudge = safe(() => weatherNudge(data.weather, data.events), '');
   data.payday = safe(() => paydayInfo(data.isoDate), null);
   data.beforePay = safe(() => billsBeforePayday(data.isoDate), null);
+  data.hours = safe(shiftHoursSummary, null);
+  if (data.payday && data.hours && data.hours.period && data.hours.period.shifts) {
+    data.payday.line += ' ' + data.hours.period.hours + ' h since ' + data.hours.period.since
+      + (data.hours.period.estPay ? ' (about $' + data.hours.period.estPay + ' before tax)' : '') + '.';
+  }
   data.certs = safe(() => certWarnings(data.todayIso), [])
     .concat(safe(() => renewalWarnings(data.todayIso), []))
     .sort((a, b) => a.days - b.days);
@@ -510,6 +515,7 @@ function saveToday(result, data) {
     weather: data.weather || null,
     weatherNudge: data.weatherNudge || '',
     beforePay: data.beforePay || null,
+    hours: data.hours || null,
     payday: data.payday || null,
     acts: result.acts || [],
     events: (data.events || []).map(e => ({
@@ -616,6 +622,7 @@ function getEvents(from, to) {
         endLabel:   allDay ? '' : (runsOn ? 'past midnight' : clockLabel(e1)),
         continues: carried,
         day: fmt(s1, 'EEE MMM d'),
+        date: fmt(s1, 'yyyy-MM-dd'),
         where: e.getLocation() || '',
         guests: guests,
         mine: mine
@@ -1637,6 +1644,14 @@ function doGet(e) {
 function bridge(p) {
   const json = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
   try {
+    if (p.action === 'week') {
+      const from = new Date(); from.setHours(0, 0, 0, 0);
+      const days = Math.max(1, Math.min(Number(p.days) || 7, 14));
+      return json({ events: getEvents(from, addDays(from, days)).map(e => ({ title: e.title, date: e.date, day: e.day,
+        start: e.start, end: e.end, startLabel: e.startLabel, endLabel: e.endLabel, allDay: e.allDay, where: e.where,
+        shift: isShiftTitle(e.title) })), hours: shiftHoursSummary() });
+    }
+    if (p.action === 'addevent') return json(addEventFromApp(p));
     if (p.action === 'ping') return json({ ok: true, version: ENGINE_VERSION, at: fmt(new Date(), 'yyyy-MM-dd HH:mm') });
     if (p.action === 'searchmail') return json({ results: searchMail(p.q) });
     if (p.action === 'thread') return json(readThreadForApp(p.id, p.markread !== 'no'));
@@ -1734,8 +1749,94 @@ function replyFromApp(id, body, all) {
     const from = rcpt.find(a => aliases.indexOf(a) !== -1);
     if (from) opts.from = from;
   } catch (e) {}
+  if (isMine(addrOf(target.getFrom()), ctx)) {
+    // a follow-up on a thread you started: write to the people you wrote to
+    const to = addrList(target.getTo()).filter(a => !isMine(a, ctx));
+    if (!to.length) return { error: 'Nobody else is on this email to reply to.' };
+    const cc = all ? addrList(target.getCc()).filter(a => !isMine(a, ctx)) : [];
+    const subj = /^re:/i.test(th.getFirstMessageSubject()) ? th.getFirstMessageSubject() : 'Re: ' + th.getFirstMessageSubject();
+    GmailApp.sendEmail(to.join(','), subj, text, Object.assign({}, opts, cc.length ? { cc: cc.join(',') } : {}));
+    return { ok: true, from: opts.from || CFG.email, to: to.join(', ') };
+  }
   if (all) target.replyAll(text, opts); else target.reply(text, opts);
   return { ok: true, from: opts.from || CFG.email, to: addrOf(target.getFrom()) };
+}
+
+/*
+ * Shifts. Anything on your calendar whose title has one of the words in
+ * Settings → shift_words (default "shift") counts as a shift; the app's
+ * "Add shift" names them "Shift — <site>". Hours are totalled since the
+ * last payday (from payday_anchor + payday_interval_days), and estimated
+ * pay when hourly_rate is set.
+ */
+function isShiftTitle(title) {
+  const words = String(setText('shift_words', 'shift')).split(',').map(x => x.trim()).filter(Boolean)
+    .map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return !!words.length && new RegExp('\\b(' + words.join('|') + ')\\b', 'i').test(String(title || ''));
+}
+
+function shiftHours(from, to) {
+  let ms = 0, count = 0;
+  const seen = {};
+  CalendarApp.getAllCalendars().forEach(cal => {
+    let evs = [];
+    try { evs = cal.getEvents(from, to); } catch (e) { return; }
+    evs.forEach(e => {
+      if (e.isAllDayEvent() || !isShiftTitle(e.getTitle())) return;
+      try { if (e.getMyStatus() === CalendarApp.GuestStatus.NO) return; } catch (x) {}
+      const key = e.getTitle() + '|' + e.getStartTime().getTime();
+      if (seen[key]) return;
+      seen[key] = true;
+      const s = Math.max(e.getStartTime().getTime(), from.getTime()), en = Math.min(e.getEndTime().getTime(), to.getTime());
+      if (en > s) { ms += en - s; count++; }
+    });
+  });
+  return { hours: Math.round(ms / 360000) / 10, shifts: count };
+}
+
+/* this pay period so far (since the last payday) and the week ahead */
+function shiftHoursSummary() {
+  const now = new Date();
+  const pay = daysToPayday(fmt(now, 'yyyy-MM-dd'));
+  const step = setNum('payday_interval_days', 14);
+  const out = {};
+  if (pay) {
+    const next = addDays(now, pay.days); next.setHours(0, 0, 0, 0);
+    const start = addDays(next, -step);
+    const done = shiftHours(start, now);
+    out.period = { since: fmt(start, 'MMM d'), hours: done.hours, shifts: done.shifts, payday: pay.date };
+    const rate = setNum('hourly_rate', 0);
+    if (rate) out.period.estPay = Math.round(done.hours * rate);
+  }
+  const weekStart = new Date(now); weekStart.setHours(0, 0, 0, 0);
+  const wk = shiftHours(weekStart, addDays(weekStart, 7));
+  out.next7 = { hours: wk.hours, shifts: wk.shifts };
+  return out;
+}
+
+/* add an event (or a shift) to the main calendar from the app */
+function addEventFromApp(p) {
+  const title = String(p.title || '').trim().slice(0, 200);
+  if (!title) return { error: 'Needs a title.' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.date || ''))) return { error: 'Needs a date.' };
+  const cal = CalendarApp.getDefaultCalendar();
+  const opts = p.where ? { location: String(p.where).slice(0, 200) } : {};
+  if (p.allday === 'yes' || !p.start) {
+    const ev = cal.createAllDayEvent(title, new Date(p.date + 'T12:00:00'), opts);
+    return { ok: true, id: ev.getId() };
+  }
+  const hm = x => /^\d{1,2}:\d{2}$/.test(String(x || ''));
+  if (!hm(p.start) || (p.end && !hm(p.end))) return { error: 'Times look wrong.' };
+  const [sh, sm] = p.start.split(':').map(Number);
+  const start = new Date(p.date + 'T12:00:00'); start.setHours(sh, sm, 0, 0);
+  let end;
+  if (p.end) {
+    const [eh, em] = p.end.split(':').map(Number);
+    end = new Date(p.date + 'T12:00:00'); end.setHours(eh, em, 0, 0);
+    if (end <= start) end = addDays(end, 1);   // an overnight shift ends tomorrow
+  } else end = new Date(start.getTime() + 3600000);
+  const ev = cal.createEvent(title, start, end, opts);
+  return { ok: true, id: ev.getId(), hours: Math.round((end - start) / 360000) / 10 };
 }
 
 /* one attachment, for the app to open — up to 3 MB */
@@ -4580,6 +4681,7 @@ function weeklyReviewRun() {
   }
   const sortedWeek = String(setText('sort_last_run', ''));
   const loud = safe(() => loudestSenders(7, 8), []);
+  const wkHours = safe(() => shiftHours(addDays(now, -7), now), { hours: 0, shifts: 0 });
   const merged = safe(mergeDuplicateLogRows, 0);
   const backedUp = safe(backupToDrive, null);
 
@@ -4606,6 +4708,7 @@ function weeklyReviewRun() {
   const html = `<div style="${S.body}"><div style="${S.wrap}">
     <p style="${S.date}">Week ending ${esc(fmt(now, 'MMMM d, yyyy'))}</p>
     <h1 style="${S.h1}">${esc(headline)}</h1>
+    ${wkHours.shifts ? `<p style="${S.dim}"><strong>${wkHours.hours} hours</strong> over ${wkHours.shifts} shift${wkHours.shifts === 1 ? '' : 's'} this week.</p>` : ''}
     <p style="${S.dim}">${events} event${events === 1 ? '' : 's'} behind you,
       ${ahead} ahead. Habits logged on ${daysWithAny} of the last 7 days${
         perfectDays ? `, all of them on ${perfectDays}` : ''}.</p>

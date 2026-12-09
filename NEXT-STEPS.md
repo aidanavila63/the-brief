@@ -1,6 +1,8 @@
-# The Brief — putting round 1 live
+# The Brief — putting the update live
 
 Do these in order. Each step says what success looks like.
+
+**Already pushed the earlier update (r8)?** Only three steps: `git am ~/Downloads/the-brief-extra.patch` then `git push`; paste the new `Code.gs` into Apps Script and save; Deploy → Manage deployments → New version. Settings should then show **Engine link: connected · 2026-12-08.r9**.
 
 1. **Push the code.** In Git Bash, in your `the-brief` folder:
    `git am ~/Downloads/the-brief-update.patch` then `git push`.
@@ -20,7 +22,7 @@ Do these in order. Each step says what success looks like.
 5. **Optional: run `sortBacklog`** to clear old inbox mail. It works 3 minutes at a time and carries on by itself every 4 hours until done (kept small so it never crowds out the briefs). `runSortBacklogStop` stops it. `undoSortLabel('Db/Promos')` (any label) puts that mail back in the inbox and marks it Db/Kept so sorting leaves it alone.
 
 6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Needed now: reading emails in the app, Accept/Decline, adding meetings and email search all go through it.
-   Success: Settings → Engine status shows **Engine link: connected · 2026-12-08.r8**, and tapping a Must-know email opens it inside the app.
+   Success: Settings → Engine status shows **Engine link: connected · 2026-12-08.r9**, and tapping a Must-know email opens it inside the app.
 
 7. **Open the app on your iPhone** and sign in once. It remembers you for 60 days; the passcode is no longer stored on the phone.
    Success: Today loads; Settings shows an **Engine status** card.

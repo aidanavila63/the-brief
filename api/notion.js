@@ -35,6 +35,8 @@ const DEFAULT_SETTINGS = {
   attention_stale_days:{ number: 10, about: 'Days before an untouched Must-know item clears itself' },
   app_url:             { value: 'https://the-database-aidan-avila.vercel.app', about: 'Where the brief email links to' },
   ai_budget_month:     { number: 5, about: 'Most the AI may spend in a month, in dollars — at the cap the rules brief takes over' },
+  shift_words:         { value: 'shift', about: 'Calendar titles with these words count as shifts for the hours total, comma separated' },
+  hourly_rate:         { number: 0, about: 'Your hourly rate, for an estimated pay line — 0 to leave it out' },
   quiet_evening:       { value: 'short', about: 'When nothing needs you tomorrow: short email, skip it, or full' },
   ai_work_text:        { value: 'no', about: 'When AI is on: no = City of Toronto email goes as subject and sender only' },
   outdoor_words:       { value: 'football, practice, game, call-out, callout, FWB, outdoor, run, hike, field, BBQ', about: 'Calendar words that mean outdoors — rain or cold on those days gets a line in the brief' },
@@ -361,6 +363,20 @@ const ACTIONS = {
     return engineCall({ action: 'attachment', id: String(id), m: String(Number(m) || 0), a: String(Number(a) || 0) });
   },
 
+  /* the live calendar for the next week, with shift hours */
+  async week({ days }) {
+    return engineCall({ action: 'week', days: String(Math.max(1, Math.min(Number(days) || 7, 14))) });
+  },
+
+  async addEvent({ title, date, start, end, where, allDay, shift }) {
+    const name = String(title || '').trim();
+    if (!name && !shift) throw new Error('needs a title');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) throw new Error('needs a date');
+    const full = shift ? ('Shift — ' + (name || 'EO')) : name;
+    return engineCall({ action: 'addevent', title: full.slice(0, 200), date, start: start || '', end: end || '',
+      where: String(where || '').slice(0, 200), allday: allDay ? 'yes' : 'no' });
+  },
+
   async rsvp({ id, reply }) {
     if (!id || !['accept', 'decline'].includes(reply)) throw new Error('needs an invitation and accept or decline');
     return engineCall({ action: 'rsvp', id: String(id), reply });
@@ -404,6 +420,8 @@ const ACTIONS = {
     if (sum.openTasks) bits.push(plural(sum.openTasks, 'open task', 'open tasks') + '.');
     if (sum.habitsLeft && sum.habitsLeft.length) bits.push('Habits left: ' + sum.habitsLeft.join(', ') + '.');
     if (sum.payday) bits.push(sum.payday);
+    const hrs = (P.hours || {}).period;
+    if (hrs && hrs.shifts) bits.push(hrs.hours + ' hours worked since ' + hrs.since + '.');
     if (P.weatherNudge) bits.push(P.weatherNudge);
     return { text: bits.join(' '), summary: sum };
   },
@@ -832,7 +850,7 @@ const ACTIONS = {
     return { ok: true, habit: txt(matches[0].properties.Name), on: r.on };
   },
 
-  async addTask({ name, project, parent, priority, due, projectId, repeat, source }) {
+  async addTask({ name, project, parent, priority, due, projectId, repeat, source, link, threadId }) {
     if (!String(name || '').trim()) throw new Error('needs a name');
     const props = {
       Name: { title: [{ text: { content: String(name).trim().slice(0, 190) } }] },
@@ -845,6 +863,11 @@ const ACTIONS = {
     if (priority) props.Priority = { select: { name: priority } };
     if (due && /^\d{4}-\d{2}-\d{2}$/.test(due)) props.Due = { date: { start: due } };
     if (repeat) props.Repeat = { select: { name: repeat } };
+    if (link && /^https:\/\//.test(String(link))) props.Link = { url: String(link).slice(0, 400) };
+    if (threadId && /^[0-9a-f]{10,20}$/i.test(String(threadId))) {
+      props.ThreadId = { rich_text: [{ text: { content: String(threadId) } }] };
+      props.Source = { select: { name: 'Email' } };
+    }
     const p = await notion('pages', 'POST', { parent: { database_id: DB.tasks }, properties: props });
     return { id: p.id };
   },
