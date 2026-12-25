@@ -894,6 +894,7 @@ DAY = c ? c.v : {error:e.message};
 }
 DAY_LOADING = false;
 if(TAB==='today') render();
+setTimeout(readAhead, 1200);
 }
 
 function clock(hhmm){
@@ -1047,14 +1048,64 @@ return m ? m[1] : '';
 let MAIL = null;
 function openMail(id, link, prefill){
 if(!id){ if(link) window.open(link, '_blank'); return; }
-MAIL = {id:id, link:link||'', loading:true, all:false, draft:prefill||'', replying:!!prefill};
+const ready = MAILS[id];
+MAIL = Object.assign({id:id, link:link||'', loading:!ready, all:false, draft:prefill||'', replying:!!prefill}, ready ? ready.t : {});
+if(link) MAIL.link = link;
 drawMail();
 history.pushState({mail:id}, '');
+import('/preview.js').catch(function(){});
+if(ready) fetchFiles();
+/* even when it opened from what was read ahead, ask again: that marks it read and picks up anything new */
 api('openThread', {id:id}).then(function(t){
+keepMail(t);
 if(!MAIL || MAIL.id !== id) return;
+const same = ready && sameMail(ready.t, t);
 MAIL = Object.assign(MAIL, t, {loading:false});
-drawMail();
-}).catch(function(e){ if(MAIL && MAIL.id===id){ MAIL.loading=false; MAIL.error=e.message; drawMail(); } });
+if(!same){ const typed = $('#mreply'), at = typed && document.activeElement===typed ? typed.selectionStart : -1; drawMail(); if(at>=0){ const b = $('#mreply'); if(b){ b.focus(); b.setSelectionRange(at, at); } } }
+fetchFiles();
+}).catch(function(e){ if(MAIL && MAIL.id===id && MAIL.loading){ MAIL.loading=false; MAIL.error=e.message; drawMail(); } });
+}
+/*
+ * Reading ahead. The emails on screen are fetched together after the page
+ * settles, and an open email's first files too, so a tap shows them at once.
+ * Kept in memory only: closing the app clears them.
+ */
+const MAILS = {}, FILES = {};
+let AHEAD = false;
+function keepMail(t){
+if(!t || !t.id || t.error) return;
+delete MAILS[t.id]; MAILS[t.id] = {t:t, at:Date.now()};
+Object.keys(MAILS).slice(0, -30).forEach(function(k){ delete MAILS[k]; });
+}
+function sameMail(a, b){ return JSON.stringify(a.messages)===JSON.stringify(b.messages); }
+function savingData(){ const c = navigator.connection; return !!(c && c.saveData); }
+async function readAhead(){
+if(AHEAD || !DAY || DAY.stale || !DAY.payload || savingData()) return;
+const P = DAY.payload, ids = [];
+['mustKnow','coverage','remember','waiting','hiring'].forEach(function(k){ (Array.isArray(P[k])?P[k]:[]).forEach(function(i){
+const id = i && !i.settled ? threadIdFromLink(i.link) : '';
+if(id && ids.indexOf(id)<0 && !(MAILS[id] && Date.now()-MAILS[id].at < 15*60000)) ids.push(id); }); });
+if(!ids.length) return;
+AHEAD = true;
+const get = function(list){ return list.length ? api('openThreads', {ids:list}).then(function(r){ (r.threads||[]).forEach(function(t){ if(!MAILS[t.id] || Date.now()-MAILS[t.id].at > 60000) keepMail(t); }); }).catch(function(){}) : null; };
+await Promise.all([get(ids.slice(0,4)), get(ids.slice(4,8))]);
+AHEAD = false;
+}
+function getFile(id, m, a){
+const k = id+':'+m+':'+a;
+if(!FILES[k]){
+FILES[k] = api('attachment', {id:id, m:m, a:a});
+FILES[k].catch(function(){ delete FILES[k]; });
+Object.keys(FILES).slice(0, -8).forEach(function(x){ delete FILES[x]; });
+}
+return FILES[k];
+}
+/* the newest message's first two previewable files, up to 1 MB each */
+function fetchFiles(){
+const M = MAIL; if(!M || !M.messages || savingData()) return;
+const m = M.messages.slice().reverse().filter(function(x){ return (x.attachments||[]).length; })[0];
+if(m) m.attachments.filter(function(a){ return a.size <= 1048576 && /\.(xlsx|xlsm|csv|docx|pdf|jpe?g|png|heic|txt)$/i.test(a.name); }).slice(0, 2)
+.forEach(function(a){ getFile(M.id, m.i, a.i).catch(function(){}); });
 }
 function closeMail(fromHistory){
 MAIL = null;
@@ -1119,7 +1170,8 @@ const r = await api('replyThread', {id:MAIL.id, body:text, all:!!MAIL.all});
 toast('Sent to ' + (r.to||'them') + (r.from ? ' from ' + r.from : ''));
 MAIL.replying = false; MAIL.draft = '';
 const id = MAIL.id;
-api('openThread', {id:id}).then(function(t){ if(MAIL && MAIL.id===id){ MAIL = Object.assign(MAIL, t); drawMail(); } }).catch(function(){});
+delete MAILS[id];
+api('openThread', {id:id}).then(function(t){ keepMail(t); if(MAIL && MAIL.id===id){ MAIL = Object.assign(MAIL, t); drawMail(); } }).catch(function(){});
 drawMail();
 }catch(e){ oops(e.message); if(btn){ btn.disabled = false; btn.textContent = 'Send'; } }
 }
@@ -1146,7 +1198,7 @@ toast('Muted ' + who + ' \u2014 their mail will be filed away', {undo:function()
 async function archiveMail(){
 if(!MAIL) return;
 const id = MAIL.id;
-try{ await api('archiveThread', {id:id}); toast('Archived'); closeMail(); }
+try{ await api('archiveThread', {id:id}); delete MAILS[id]; toast('Archived'); closeMail(); }
 catch(e){ oops(e.message); }
 }
 /*
@@ -1164,7 +1216,7 @@ const P = FILE = {name:att.name||'Attachment', zoom:1, tabs:null, tab:0, urls:[]
 history.pushState({prev:1}, '');
 drawPrev();
 try{
-const r = await api('attachment', {id:MAIL.id, m:mi, a:ai});
+const r = await getFile(MAIL.id, mi, ai);
 if(FILE!==P) return;
 const bytes = Uint8Array.from(atob(r.data), function(c){ return c.charCodeAt(0); });
 P.name = r.name || P.name; P.type = r.type || 'application/octet-stream';

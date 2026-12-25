@@ -89,3 +89,9 @@ Attachments in the email reader open as an in-app preview (`preview.js`, loaded
 on first use): Excel, CSV, Word, PDF, photos, text. Read on the phone; nothing
 is sent anywhere. `vendor/` holds SSF (number formats) and pdf.js. No preview
 for old `.xls`/`.doc`, PowerPoint, or files over 3 MB (engine limit).
+
+## 25 December 2026: faster email and attachments (engine r12)
+Emails on Today are read ahead together (`openThreads`, engine `threads`), and
+an open email's first two files. In memory only, never marks mail read. The
+engine keeps your addresses cached for 30 minutes instead of asking Notion on
+every open. Works with an r11 engine, just without reading ahead.

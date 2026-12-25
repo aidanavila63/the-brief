@@ -180,6 +180,8 @@ ok(boot.focus.length === 3, 'bootstrap returns the focus list');
 /* email reader */
 const th = await ACTIONS.openThread({ id: '19a2b3c4d5e6f708' });
 ok(th.subject === 'Relief list' && engineCalls[engineCalls.length - 1].action === 'thread', 'open an email through the engine');
+await ACTIONS.openThreads({ ids: ['19a2b3c4d5e6f708', 'x" OR 1', '19a2b3c4d5e6f709'] });
+ok(engineCalls[engineCalls.length - 1].action === 'threads' && engineCalls[engineCalls.length - 1].ids === '19a2b3c4d5e6f708,19a2b3c4d5e6f709', 'emails on screen are read ahead, bad ids dropped');
 let badId = false; try { await ACTIONS.openThread({ id: 'x" OR 1' }); } catch (e) { badId = /bad email id/.test(e.message); }
 ok(badId, 'odd ids are refused before reaching the engine');
 await ACTIONS.replyThread({ id: '19a2b3c4d5e6f708', body: 'Thanks', all: true });

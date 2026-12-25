@@ -520,6 +520,12 @@ const ACTIONS = {
     return engineCall({ action: 'thread', id: String(id) });
   },
 
+  /* read ahead the emails on screen, so a tap opens them at once */
+  async openThreads({ ids }) {
+    const list = (Array.isArray(ids) ? ids : []).map(String).filter(x => /^[0-9a-f]{10,20}$/i.test(x)).slice(0, 6);
+    return list.length ? engineCall({ action: 'threads', ids: list.join(',') }) : { threads: [] };
+  },
+
   async replyThread({ id, body, all }) {
     if (!/^[0-9a-f]{10,20}$/i.test(String(id || ''))) throw new Error('bad email id');
     if (!String(body || '').trim()) throw new Error('nothing to send');

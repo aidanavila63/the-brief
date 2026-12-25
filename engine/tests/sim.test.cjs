@@ -201,6 +201,7 @@ const props = { WEB_SECRET: 'sim-secret-0001', WEB_APP_URL: 'https://script.exam
 const mails = [], pushes = [], drive = [], aiCalls = [];
 let AI_REPLY = () => ({ code: 500, text: '' });
 const pad = n => String(n).padStart(2, '0');
+const cached = {};
 const ctx = {
   console, BigInt, Date, Math, JSON, Object, Array, String, Number, RegExp, Error, parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
   Logger: { log: () => {} },
@@ -233,6 +234,7 @@ const ctx = {
     return { getResponseCode: () => r.code, getContentText: () => r.text };
   } },
   CalendarApp, GmailApp,
+  CacheService: { getScriptCache: () => ({ get: k => cached[k] || null, put: (k, v) => { cached[k] = v; } }) },
   MailApp: { sendEmail: o => mails.push(o) },
   DriveApp: (function () {
     const files = [];
@@ -441,6 +443,9 @@ ok(w1 - w0 <= 1, 'unchanged schedule is not rewritten: ' + (w1 - w0) + ' write(s
 const reliefT = threads[7];
 const B = a => J(E.doGet({ parameter: Object.assign({ t: 'sim-secret-0001', format: 'json' }, a) }));
 let rd;
+run('read ahead', () => { rd = B({ action: 'threads', ids: reliefT.id + ',ffffffffffff,' + threads[6].id }); });
+ok(rd.threads.length === 2 && rd.threads[0].id === reliefT.id && rd.threads[0].messages[0].body.length > 0, 'several emails read at once, missing ones skipped');
+ok(!reliefT.read && JSON.parse(cached.app_ctx).me.length > 0, 'reading ahead does not mark them read, and your addresses are remembered');
 run('reader: open a thread', () => { rd = B({ action: 'thread', id: reliefT.id }); });
 ok(rd.subject === reliefT.f.subject && rd.messages.length === 1 && rd.messages[0].body.length > 0, 'thread opens with its text');
 ok(rd.messages[0].attachments.length === 1 && rd.messages[0].attachments[0].name === 'Relief list.pdf', 'attachments listed');

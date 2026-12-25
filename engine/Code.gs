@@ -49,7 +49,7 @@ const CFG = {
 };
 
 /* bump when the engine changes, so Settings can show the app is talking to the new one */
-const ENGINE_VERSION = '2026-12-25.r11';
+const ENGINE_VERSION = '2026-12-25.r12';
 
 const PROP = PropertiesService.getScriptProperties();
 const NOTION_TOKEN = () => PROP.getProperty('NOTION_TOKEN');
@@ -1669,6 +1669,7 @@ function bridge(p) {
     if (p.action === 'ping') return json({ ok: true, version: ENGINE_VERSION, at: fmt(new Date(), 'yyyy-MM-dd HH:mm') });
     if (p.action === 'searchmail') return json({ results: searchMail(p.q) });
     if (p.action === 'thread') return json(readThreadForApp(p.id, p.markread !== 'no'));
+    if (p.action === 'threads') return json(readThreadsForApp(p.ids));
     if (p.action === 'reply') return json(replyFromApp(p.id, p.body, p.all === 'yes', p.expect));
     if (p.action === 'compose') return json(composeFromApp(p.to, p.subject, p.body));
     if (p.action === 'people') return json({ people: findPeople(p.q) });
@@ -1719,10 +1720,29 @@ function cleanBody(text) {
   return t.length > 12000 ? t.slice(0, 12000) + '\n…' : t;
 }
 
+/* your own addresses, remembered for half an hour so opening an email doesn't wait on Notion */
+function appContext() {
+  let c = null;
+  try { c = CacheService.getScriptCache(); const hit = c.get('app_ctx'); if (hit) return JSON.parse(hit); } catch (e) {}
+  const ctx = senderContext();
+  if (Object.keys(settings()).length) { try { c.put('app_ctx', JSON.stringify(ctx), 1800); } catch (e) {} }
+  return ctx;
+}
+
+/* several emails at once, read ahead of a tap; never marks them read, stops after 12 seconds */
+function readThreadsForApp(ids) {
+  const started = Date.now(), out = [];
+  String(ids || '').split(',').filter(Boolean).slice(0, 6).forEach(id => {
+    if (Date.now() - started > 12000) return;
+    try { const t = readThreadForApp(id, false); if (!t.error) out.push(t); } catch (e) {}
+  });
+  return { threads: out };
+}
+
 function readThreadForApp(id, markRead) {
   const th = GmailApp.getThreadById(String(id || ''));
   if (!th) return { error: 'That email is no longer in Gmail.' };
-  const ctx = senderContext();
+  const ctx = appContext();
   const msgs = th.getMessages();
   const out = {
     id: th.getId(), subject: th.getFirstMessageSubject() || '(no subject)', link: threadLink(th.getId()),
