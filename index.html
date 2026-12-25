@@ -32,7 +32,7 @@
 html{background:var(--bg);-webkit-text-size-adjust:100%;font-synthesis-weight:none}
 body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:400 16px/1.45 Figtree,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;padding-top:env(safe-area-inset-top)}
 /* an older Home Screen icon draws white clock text over the page; this strip keeps it readable */
-body::before{content:'';position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:#1D1F21;z-index:70}
+body::before{content:'';position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:var(--bg);z-index:70}
 button,input,textarea,select{font-family:inherit}
 button{cursor:pointer;color:inherit}
 :focus-visible{outline:2px solid var(--text);outline-offset:2px}
@@ -184,6 +184,7 @@ textarea{line-height:1.5;resize:vertical;min-height:130px;display:block}
 .pair{display:flex;gap:10px;align-items:center;margin-top:10px}.pair>input,.pair>select{min-width:0}
 .btn{border:none;border-radius:16px;padding:0 18px;min-height:48px;font-size:15.5px;font-weight:700;background:var(--card);box-shadow:var(--shadow);white-space:nowrap}
 .card .btn{background:var(--card2);box-shadow:none}
+a.btn{display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
 .btn:disabled{opacity:.5}.btn.solid,.card .btn.solid{background:var(--text);color:var(--on)}.btn.small{min-height:44px;padding:0 16px}
 .fld{display:block;font-size:14px;font-weight:600;color:var(--dim)}.fld>input,.fld>select,.fld>textarea{margin-top:6px;font-weight:400}.pair>.fld{flex:1;min-width:0}
 .filepick{display:block;margin-top:12px;font-size:14px;color:var(--dim)}.filepick input{margin-bottom:6px;font-size:14px}

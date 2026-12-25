@@ -148,6 +148,17 @@ async function trackAppSpend(cost) {
  * Needs ENGINE_URL and ENGINE_SECRET in Vercel, which are already set for
  * rescheduling; the engine answers these as JSON.
  */
+/* the engine sent a web page back: which of the usual causes is it? */
+export function pageReason(html) {
+  const t = String(html || '').replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&#39;|&rsquo;/g, "'").replace(/\s+/g, ' ');
+  if (/isn't valid here/i.test(t)) return 'It is running an old version. In Apps Script: Deploy, Manage deployments, pencil, New version, Deploy';
+  if (/link isn't valid|link expired/i.test(t)) return 'The secret does not match. Run showEngineConnection in Apps Script and copy ENGINE_SECRET into Vercel, then redeploy there';
+  if (/sign in|accounts\.google|need access|request access|permission/i.test(t)) return 'Google wants a sign-in. In Apps Script: Deploy, Manage deployments, pencil, set Who has access to Anyone, New version, Deploy';
+  if (/unable to open|not found|does not exist|no longer/i.test(t)) return 'The address is dead. Run showEngineConnection in Apps Script and copy ENGINE_URL into Vercel, then redeploy there';
+  if (/active habits|tap any line/i.test(t)) return 'It is running an old version. In Apps Script: Deploy, Manage deployments, pencil, New version, Deploy';
+  return 'In Apps Script: Deploy, Manage deployments, pencil, New version, Deploy. Update the one whose address is ENGINE_URL in Vercel';
+}
+
 async function engineCall(params) {
   if (!process.env.ENGINE_URL || !process.env.ENGINE_SECRET) {
     throw new Error('The engine is not connected — add ENGINE_URL and ENGINE_SECRET in Vercel (run showEngineConnection in Apps Script)');
@@ -158,7 +169,9 @@ async function engineCall(params) {
   const text = await r.text();
   let j;
   try { j = JSON.parse(text); } catch (e) {
-    throw new Error('The engine answered with a page, not data — in Apps Script: Deploy, Manage deployments, New version');
+    const why = pageReason(text);
+    console.error('engine answered with a page:', why);
+    throw new Error('The engine answered with a page. ' + why);
   }
   if (j.error) throw new Error(j.error);
   return j;

@@ -270,6 +270,9 @@ ok((await ACTIONS.browse({ kind: 'notes' })).rows.some(r => r.day === '2026-12-0
 await ACTIONS.setDue({ id: doneT.id, due: '2027-02-01' });
 ok(pages[bare(doneT.id)].properties.Due.date.start === '2027-02-01', 'a due date can be moved');
 
+const { pageReason } = await import('../api/notion.js');
+ok(/old version/.test(pageReason("<p class=\"m\">That link isn't valid here.</p>")) && /secret does not match/.test(pageReason("<p>That link isn't valid. Buttons from briefs</p>")) && /sign-in/.test(pageReason('<title>Sign in - Google Accounts</title>')) && /address is dead/.test(pageReason('<p>Sorry, unable to open the file at this time.</p>')) && /old version/.test(pageReason('<h1>The Brief</h1><p>Tap any line to change it.</p>')), 'a page from the engine is explained by its cause');
+
 /* Siri gets bare text; the engine can push without the passcode */
 const { default: handler } = await import('../api/notion.js');
 const { default: push } = await import('../api/push.js');
