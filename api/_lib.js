@@ -171,6 +171,13 @@ export function passcodeMatches(supplied) {
   return passcode().length >= 4 && safeEqual(String(supplied || '').trim(), passcode());
 }
 
+/* the engine proves itself with the secret it already shares with this server */
+export function engineSecretMatches(req) {
+  const want = String(process.env.ENGINE_SECRET || '').trim();
+  const got = String((req.headers || {})['x-engine-secret'] || '').trim();
+  return want.length >= 12 && safeEqual(got, want);
+}
+
 /*
  * Returns null when the request may go on, or [status, message] when not.
  * With no APP_PASSCODE set on the server, nothing is let in.

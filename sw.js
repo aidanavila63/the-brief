@@ -1,8 +1,11 @@
 // The Brief service worker: the app shell offline, push notifications.
 // Never caches /api/ or anything from another site (Open-Meteo, Notion's
 // expiring image links) — those used to pile up in the cache forever.
-const CACHE = 'brief-shell-v39';
-const SHELL = ['/', '/index.html', '/manifest.json', '/icons/icon-192.png', '/apple-touch-icon.png'];
+const CACHE = 'brief-shell-v40';
+const SHELL = ['/', '/index.html', '/parse.js', '/manifest.json',
+  '/fonts/young-serif.woff2', '/fonts/figtree-400.woff2', '/fonts/figtree-500.woff2',
+  '/fonts/figtree-600.woff2', '/fonts/figtree-700.woff2',
+  '/icons/icon-192.png', '/apple-touch-icon.png'];
 const SLOW_MS = 3000;   // on a weak signal, the saved app opens after 3 s
 
 self.addEventListener('install', e => {

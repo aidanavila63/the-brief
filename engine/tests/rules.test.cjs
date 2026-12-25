@@ -34,5 +34,7 @@ fixtures.forEach((f, i) => {
 // gist extraction
 const g = x.gistOf('Hi Aidan,\n\nCould you take a look at the lane ropes at Gus Ryder this week? They are tangled.\n\nOn Mon, Dec 7 Chris wrote:\n> old', 'Lane ropes');
 if (g !== 'Could you take a look at the lane ropes at Gus Ryder this week?') { fail++; console.log('gist wrong:', g); } else pass++;
+// the City sends as First.Last@, the setting holds firstlast@
+if (!x.isMine('Aidan.Avila@toronto.ca', ctx) || x.isMine('alicia.martinez@toronto.ca', ctx) || x.isMine('', ctx)) { fail++; console.log('own address with a dot not recognised'); } else pass++;
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

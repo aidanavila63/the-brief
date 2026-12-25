@@ -1,45 +1,39 @@
-# The Brief — putting the update live
+# Putting the December refresh live
 
-Do these in order. Each step says what success looks like.
+## 1. The app
 
-**Already pushed the earlier update (r8)?** Only three steps: `git am ~/Downloads/the-brief-extra.patch` then `git push`; paste the new `Code.gs` into Apps Script and save; Deploy → Manage deployments → New version. Settings should then show **Engine link: connected · 2026-12-08.r9**.
+**Either** ask Claude to push it (works from a phone).
 
-1. **Push the code.** In Git Bash, in your `the-brief` folder:
-   `git am ~/Downloads/the-brief-update.patch` then `git push`.
-   Success: Vercel shows a new deployment going Ready within about a minute.
+**Or** on the computer, in Git Bash:
 
-2. **Paste the engine.** Open the Apps Script project → `Code.gs` → select all → paste all of `engine/Code.gs` from the zip → Save.
-   Success: the save icon stops spinning with no red error bar.
+    cd ~/the-brief && git pull && git am ~/Downloads/the-brief-refresh.patch && git push
 
-3. **Run `setUpTriggers`** (function picker at the top → Run). Google will ask for permission again, because the engine now also saves a weekly backup to Drive — choose your account, Advanced, then Allow.
-   Success: the log lists "every 1 h sortInbox (mode: on)" plus the morning, evening and Sunday triggers.
+Success: Vercel shows a new deployment Ready in about a minute, and the app has a big "Today" title with Day, Email and Week under it.
+If `git am` stops with an error, an earlier patch is sitting unpushed. Run `git am --abort && git reset --hard origin/main`, then the line above again.
 
-   Optional: run `backupToDrive` once now. Success: a folder "The Brief backups" appears in your Drive with one .json file.
+If the clock at the top of the phone is hard to read, remove the app from the Home Screen and add it again.
 
-4. **Run `previewSort`** once.
-   Success: the log lists what *would* be filed — check nothing important is headed for Db/Promos or Db/Updates. If something is, add the sender to **Settings → People → Always show mail from** in the app.
+## 2. The engine (computer)
 
-5. **Optional: run `sortBacklog`** to clear old inbox mail. It works 3 minutes at a time and carries on by itself every 4 hours until done (kept small so it never crowds out the briefs). `runSortBacklogStop` stops it. `undoSortLabel('Db/Promos')` (any label) puts that mail back in the inbox and marks it Db/Kept so sorting leaves it alone.
+1. Apps Script → `Code.gs` → select all → paste `engine/Code.gs` → Save.
+2. Deploy → Manage deployments → pencil → New version → Deploy. There are two active deployments: update the one whose address matches `ENGINE_URL` in Vercel.
 
-6. **Redeploy the web app** (Deploy → Manage deployments → pencil → Version: New version → Deploy). Needed now: reading emails in the app, Accept/Decline, adding meetings and email search all go through it.
-   Success: Settings → Engine status shows **Engine link: connected · 2026-12-08.r9**, and tapping a Must-know email opens it inside the app.
+Success: in the app, Tools → Settings shows **Engine link: connected, 2026-12-25.r11**, and the next brief arrives as a notification.
 
-7. **Open the app on your iPhone** and sign in once. It remembers you for 60 days; the passcode is no longer stored on the phone.
-   Success: Today loads; Settings shows an **Engine status** card.
+This step fixes notifications (refused since 8 December), stops your own work emails showing up as Must know, and lets Undo remove a calendar event. The rest of the app works without it.
 
-8. **Shortcuts** (optional): POST to `https://<your app>/api/notion` with header `x-passcode: <your passcode>` and JSON like `{"action":"logHabitByName","name":"water"}`, `{"action":"addTask","name":"…","source":"Shortcut"}`, `{"action":"syncReminders","reminders":[{"title":"…","due":"2026-12-20"}]}`, `{"action":"appendNote","text":"…"}` (dictate a line into today's note) or `{"action":"summary"}` for a widget.
+## 3. Siri
 
-   **Forward to Brief** needs no setup: forward any email to aidanavila63+brief@gmail.com and it becomes a task within the hour.
+Tools → Siri and your phone. About five minutes.
 
-9. **So Claude can push directly next time:** install the Claude GitHub App on the `the-brief` repo at https://github.com/apps/claude/installations/select_target.
+## 4. Finn (optional, free)
 
-## Good to know
-- Emails open inside the app. Reply sends from your work address when the email went to it and that address is set up in Gmail under Settings → Accounts → "Send mail as"; otherwise from your Gmail. "Open in Gmail" is always at the bottom.
-- Buttons in brief emails (Seen, Accept, Add to calendar, habits) now work for 7 days and no longer carry the web-app secret. Buttons in briefs sent before this update stop working — use a newer brief or the app.
-- Quiet evenings (nothing needs you tomorrow) get a short email. Settings → The brief → Quiet evenings changes that to Skip or Full.
-- AI, if you turn it on, stops at $5 a month by default (Settings → The brief → AI spending cap).
+In the app: Tools → Finn → **Turn on**. He runs on the $5 of AI credit Vercel gives every account each month, so there is no key to create.
 
-## If something looks wrong
-- No brief arrived: Settings → Engine status. "Last problem" in red says what failed; Apps Script → Executions has the full error.
-- A whole label sorted wrongly: Apps Script → `undoSortLabel('Db/<label>')`, then set **Inbox sorting** to Preview while it's adjusted.
-- Want the AI brief back: add Anthropic credit, then Settings → The brief → Who writes the brief → AI. If credit runs out again it pauses itself for 3 days and the rules take over — no failed briefs.
+If it says Vercel wants a payment method, add one on vercel.com, then tap Turn on again. Don't buy AI Gateway credits: that ends the free monthly ones.
+
+Success: the page says "Ready".
+
+## To go back
+
+Vercel → the-database → Deployments → the one from 8 December → Promote. The engine still works with it, except notifications.

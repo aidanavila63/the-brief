@@ -7,7 +7,8 @@ A personal ops app: a morning and evening brief from Gmail and Google Calendar, 
 | Part | Where it runs | What it does |
 |---|---|---|
 | `engine/Code.gs` | Google Apps Script (project "The Database") | Reads Gmail and Calendar. Writes the brief (free, by rules; AI optional), sorts the inbox hourly, saves the day's assessment to Notion, sends the brief email and push, weekly review, monthly wrap-up, weekly Drive backup. |
-| `index.html`, `sw.js`, `manifest.json` | Vercel (static) | The app. One file, no build step. Works offline. |
+| `index.html`, `sw.js`, `manifest.json`, `fonts/` | Vercel (static) | The app. No build step. Works offline. |
+| `parse.js` | Phone and server | Turns a sentence into a plan (task, shift, event, list, note, habit, question). One file used by both, so the preview, the + button and Siri always agree. |
 | `api/notion.js` | Vercel function | Everything the app reads and writes in Notion, plus a bridge to the engine for Gmail search, invitations and meetings. |
 | `api/push.js` | Vercel function | Web push to the phone. |
 | `api/health.js`, `api/version.js` | Vercel functions | Uptime check and "Update ready". |
@@ -23,6 +24,6 @@ Settings live in the Notion **Settings** table and are edited from the app (Sett
 
 ## Vercel environment
 
-`APP_PASSCODE`, `NOTION_TOKEN`, `SENSITIVE_PASSCODE`, `ENGINE_URL`, `ENGINE_SECRET` (from `showEngineConnection` in Apps Script). Optional: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (otherwise kept in Notion), `ANTHROPIC_KEY` (only for "Polish with AI").
+`APP_PASSCODE`, `NOTION_TOKEN`, `SENSITIVE_PASSCODE`, `ENGINE_URL`, `ENGINE_SECRET` (from `showEngineConnection` in Apps Script). Optional: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (otherwise kept in Notion), `ANTHROPIC_KEY` (only for "Polish with AI"). Finn needs no key on Vercel (AI Gateway free credit); `ANTHROPIC_KEY` only for a paid Claude model.
 
-See `DEVLOG.md` for history and lessons, `NEXT-STEPS.md` for putting an update live.
+Saying it: `SIRI.md`. See `DEVLOG.md` for history and lessons, `NEXT-STEPS.md` for putting an update live.

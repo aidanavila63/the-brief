@@ -4,7 +4,7 @@
  * (Crumbs hit exactly this in its Round 85).
  */
 import * as webpushModule from 'web-push';
-import { DB, txt, notion, queryAll, checkAuth, settingsMap, TZ } from './_lib.js';
+import { DB, txt, notion, queryAll, checkAuth, engineSecretMatches, settingsMap, TZ } from './_lib.js';
 
 const webpush = webpushModule.default && webpushModule.default.sendNotification
   ? webpushModule.default : webpushModule;
@@ -70,8 +70,9 @@ async function vapid() {
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const action = (req.query || {}).action;
-  // ?k= is still accepted for an engine that hasn't been updated yet
-  const denied = checkAuth(req, { allowQueryKey: true });
+  // The engine sends with its own secret (r10 on), so changing the passcode
+  // can't silence notifications again. ?k= still works for an older engine.
+  const denied = action === 'send' && engineSecretMatches(req) ? null : checkAuth(req, { allowQueryKey: true });
   if (denied) return res.status(denied[0]).json({ error: denied[1] });
 
   try {

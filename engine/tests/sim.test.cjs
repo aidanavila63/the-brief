@@ -140,6 +140,7 @@ const capThread = { id: 'cap1', tab: 'primary', capture: true, f: { subject: 'Fw
   getMessages: () => [capMsg], addLabel: l => { l.threads.cap1 = capThread; }, moveToArchive: () => { archived.cap1 = true; } };
 const ALL = threads.concat([capThread]);
 const searches = [], replies = [];
+const composed = [];
 const GmailApp = {
   search: (q, a, b) => {
     searches.push(q);
@@ -162,16 +163,19 @@ const GmailApp = {
   createLabel: makeLabel,
   moveThreadsToArchive: list => list.forEach(t => { archived[t.getId()] = true; }),
   moveThreadsToInbox: list => list.forEach(t => { delete archived[t.getId()]; }),
-  getAliases: () => ['aidanavila@toronto.ca']
+  getAliases: () => ['aidanavila@toronto.ca'],
+  sendEmail: (to, subject, body) => composed.push({ to, subject, body })
 };
 
 /* ---------- fake Calendar ---------- */
 const day0 = new Date(); day0.setHours(0, 0, 0, 0);
 const at = (d, h, m) => new Date(day0.getTime() + d * 86400000 + (h * 60 + (m || 0)) * 60000);
 function ev(title, s, e, allDay, status) {
-  return { getTitle: () => title, getStartTime: () => s, getEndTime: () => e, isAllDayEvent: () => !!allDay,
+  const tags = {};
+  return { setTag: (k, v) => { tags[k] = v; }, getTag: k => tags[k] || null, getTitle: () => title, getStartTime: () => s, getEndTime: () => e, isAllDayEvent: () => !!allDay,
     getLocation: () => 'EO', getGuestList: () => [], isOwnedByMe: () => true, getId: () => 'ev-' + title,
-    getMyStatus: () => status || 'OWNER', getCreators: () => ['organiser'], setMyStatus: () => {}, deleteEvent: () => {} };
+    getMyStatus: () => status || 'OWNER', getCreators: () => ['organiser'], setMyStatus: () => {},
+    deleteEvent() { EVENTS.splice(EVENTS.indexOf(this), 1); } };
 }
 const EVENTS = [
   ev('Meeting at Theo', at(0, 9, 50), at(0, 11, 50)),
@@ -186,6 +190,7 @@ const CalendarApp = {
     getEvents: (a, b) => EVENTS.filter(e => e.getStartTime() < b && e.getEndTime() > a) }],
   getEventById: id => EVENTS.find(e => e.getId() === id) || null,
   getDefaultCalendar: () => ({
+    getEventById: id => EVENTS.find(e => e.getId() === id) || null,
     createEvent: (t, s, e, o) => { const x = ev(t, s, e); EVENTS.push(x); return x; },
     createAllDayEvent: (t, d, o) => { const s0 = new Date(d); s0.setHours(0, 0, 0, 0); const x = ev(t, s0, new Date(s0.getTime() + 86400000), true); EVENTS.push(x); return x; } })
 };
@@ -274,7 +279,7 @@ ok(!/Declined thing/.test(body1), 'declined invite left out');
 ok(!/[?&]t=sim-secret/.test(body1), 'no raw secret in the email');
 ok(/action=ack[^"]*&s=/.test(body1), 'Seen buttons are signed');
 const p1 = pushes[pushes.length - 1] || {};
-ok(p1.headers && p1.headers['x-passcode'] === 'pass1234' && !/k=/.test(p1.url), 'push sends the passcode as a header');
+ok(p1.headers && p1.headers['x-engine-secret'] && !p1.headers['x-passcode'] && !/k=/.test(p1.url), 'push signs in with the engine secret, not the passcode');
 ok(p1.body && p1.body.kind === 'brief' && typeof p1.body.badge === 'number', 'push is a brief with a badge count');
 const todayRows = rowsIn('c82bdcc406554a0eb6e85c2b64e30817');
 ok(todayRows.length === 1, 'today record saved');
@@ -445,6 +450,16 @@ ok(rd.ok && replies.length === 1 && replies[0].body === 'Thanks, got it.', 'repl
 ok(replies[0].opts.from === 'aidanavila@toronto.ca', 'work email answered from the work address');
 run('reader: empty reply refused', () => { rd = B({ action: 'reply', id: reliefT.id, body: '  ' }); });
 ok(rd.error && replies.length === 1, 'nothing sent for an empty reply');
+run('reader: reply to someone unexpected', () => { rd = B({ action: 'reply', id: reliefT.id, body: 'Hi', expect: 'someone@else.com' }); });
+ok(/Someone else has written/.test(rd.error) && replies.length === 1, 'a reply stops if it would go to someone else');
+run('compose', () => { rd = B({ action: 'compose', to: 'p@example.com', subject: 'Saturday\nBcc: x@y.com', body: 'I can take it.' }); });
+ok(rd.ok && composed.length === 1 && composed[0].to === 'p@example.com' && composed[0].subject === 'Saturday Bcc: x@y.com', 'a new email goes out, subject on one line');
+['', 'not-an-address', 'a@b.com;c@d.com', 'a@b.com,b@b.com,c@b.com,d@b.com,e@b.com,f@b.com'].forEach(to => run('compose refused', () => { rd = B({ action: 'compose', to, subject: 'x', body: 'y' }); ok(rd.error, 'refused: ' + to); }));
+ok(composed.length === 1, 'nothing else was sent');
+const fromLine = reliefT.getMessages()[0].getFrom(), someone = (fromLine.match(/<([^>]+)>/) || [0, fromLine])[1].toLowerCase(), first = fromLine.replace(/["<].*?(?=\w)/, '').split(/[ <]/)[0];
+run('people', () => { rd = B({ action: 'people', q: first }); });
+ok(rd.people.some(x => x.addr === someone) && rd.people.every(x => (x.name + x.addr).toLowerCase().includes(first.toLowerCase())), 'a name finds the address: ' + first);
+run('people: nobody', () => { rd = B({ action: 'people', q: 'zzqx' }); }); ok(rd.people.length === 0, 'no match, no guess');
 run('reader: attachment', () => { rd = B({ action: 'attachment', id: reliefT.id, m: '0', a: '0' }); });
 ok(rd.data === 'JVBERg==' && rd.type === 'application/pdf', 'attachment comes back as data');
 run('reader: archive', () => { rd = B({ action: 'archive', id: reliefT.id }); });
@@ -472,6 +487,10 @@ run('add an overnight shift tomorrow', () => { ae = B({ action: 'addevent', titl
 ok(ae.ok && ae.hours === 8, 'overnight shift ends the next morning: ' + ae.hours);
 run('add an all-day event', () => { ae = B({ action: 'addevent', title: 'Bronze recruitment', date: tIso, allday: 'yes' }); });
 ok(ae.ok, 'all-day event added');
+run('undo the all-day event', () => { ae = B({ action: 'dropevent', id: 'ev-Bronze recruitment' }); });
+ok(ae.ok && !EVENTS.some(e => e.getTitle() === 'Bronze recruitment'), 'an event the app added can be undone');
+run('someone else\'s event is safe', () => { ae = B({ action: 'dropevent', id: 'ev-POD' }); });
+ok(ae.error && EVENTS.some(e => e.getTitle() === 'POD'), 'undo never deletes an event the app did not add');
 run('bad add refused', () => { ae = B({ action: 'addevent', title: 'x', date: 'soon' }); });
 ok(/date/.test(ae.error || ''), 'a missing date is refused');
 let wkv;

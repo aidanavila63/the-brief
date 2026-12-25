@@ -49,7 +49,7 @@ const CFG = {
 };
 
 /* bump when the engine changes, so Settings can show the app is talking to the new one */
-const ENGINE_VERSION = '2026-12-08.r9';
+const ENGINE_VERSION = '2026-12-25.r11';
 
 const PROP = PropertiesService.getScriptProperties();
 const NOTION_TOKEN = () => PROP.getProperty('NOTION_TOKEN');
@@ -438,8 +438,9 @@ function aiOverBudget() {
 
 /*
  * Send a notification through the app. PUSH_WEBHOOK (Script Properties) is
- * the app's /api/push?action=send address; if it carries ?k=<passcode>, the
- * passcode is moved into a header so it isn't left in request logs.
+ * the app's /api/push?action=send address. The engine signs in with
+ * WEB_SECRET (the same value as ENGINE_SECRET in Vercel), so a changed
+ * passcode can't stop notifications; an old ?k=<passcode> is dropped.
  * kind "brief" and "hiring" are allowed through quiet hours.
  */
 /* nothing needs you: no hiring, must-know, open coverage, near deadlines, invites or meetings to confirm */
@@ -458,12 +459,11 @@ function pushApp(title, body, url, kind, tag, badge) {
   const hook = PROP.getProperty('PUSH_WEBHOOK');
   if (!hook) return false;
   try {
-    const m = String(hook).match(/[?&]k=([^&]+)/);
     const clean = String(hook).replace(/([?&])k=[^&]+&?/, '$1').replace(/[?&]$/, '');
     const res = UrlFetchApp.fetch(clean, {
       method: 'post',
       contentType: 'application/json',
-      headers: m ? { 'x-passcode': decodeURIComponent(m[1]) } : {},
+      headers: { 'x-engine-secret': webSecret() },
       payload: JSON.stringify({ title: title, body: body || '', url: url || '/', kind: kind || '', tag: tag || '', badge: badge || 0 }),
       muteHttpExceptions: true
     });
@@ -749,7 +749,13 @@ function senderMatches(list, addr, name) {
     return n.indexOf(e) !== -1 || a.split('@')[0].indexOf(e.replace(/\s+/g, '')) !== -1;
   });
 }
-function isMine(addr, ctx) { return (ctx.me || []).indexOf(String(addr || '').toLowerCase()) !== -1; }
+/* Aidan.Avila@toronto.ca and aidanavila@toronto.ca are one person: dots and
+   +tags before the @ are ignored when deciding whether an address is yours */
+function sameBox(a) {
+  const p = String(a || '').trim().toLowerCase().split('@');
+  return p.length === 2 ? p[0].replace(/\+.*$/, '').replace(/\./g, '') + '@' + p[1] : p[0];
+}
+function isMine(addr, ctx) { const a = sameBox(addr); return !!a && (ctx.me || []).some(m => sameBox(m) === a); }
 function onWorkDomain(addr, ctx) { return senderMatches(ctx.work, addr, ''); }
 
 const NOISE_FROM = /noreply|no-reply|no_reply|donotreply|do-not-reply|notifications?@|notification@|mailer@|mailer-daemon|automated|receipts?@|billing@|news@|newsletter|digest@|marketing@|promo|hello@|info@|updates?@|e\.ctfs|engage\.|email\./i;
@@ -1072,13 +1078,13 @@ function notionAll(path, body) {
 function getOpenTasks() {
   const r = notion(`databases/${CFG.db.tasks}/query`, 'post', {
     filter: { property: 'Status', select: { equals: 'Open' } },
-    page_size: 40
+    page_size: 100
   });
   return r.results.map(p => ({
     name: txt(p.properties.Name),
     project: txt(p.properties.Project),
     due: p.properties.Due && p.properties.Due.date ? p.properties.Due.date.start : ''
-  }));
+  })).filter(t => !/ list$/i.test(t.project));   // shopping and packing lists aren't to-dos
 }
 
 function getActiveHabits() {
@@ -1652,10 +1658,20 @@ function bridge(p) {
         shift: isShiftTitle(e.title) })), hours: shiftHoursSummary() });
     }
     if (p.action === 'addevent') return json(addEventFromApp(p));
+    if (p.action === 'dropevent') {
+      // Undo for something the app just added — only ever what the app added
+      const ev = CalendarApp.getDefaultCalendar().getEventById(String(p.id || ''));
+      if (!ev) return json({ error: 'That event is already gone.' });
+      if (ev.getTag('brief') !== 'app') return json({ error: 'Only events added from The Brief can be undone here.' });
+      ev.deleteEvent();
+      return json({ ok: true });
+    }
     if (p.action === 'ping') return json({ ok: true, version: ENGINE_VERSION, at: fmt(new Date(), 'yyyy-MM-dd HH:mm') });
     if (p.action === 'searchmail') return json({ results: searchMail(p.q) });
     if (p.action === 'thread') return json(readThreadForApp(p.id, p.markread !== 'no'));
-    if (p.action === 'reply') return json(replyFromApp(p.id, p.body, p.all === 'yes'));
+    if (p.action === 'reply') return json(replyFromApp(p.id, p.body, p.all === 'yes', p.expect));
+    if (p.action === 'compose') return json(composeFromApp(p.to, p.subject, p.body));
+    if (p.action === 'people') return json({ people: findPeople(p.q) });
     if (p.action === 'archive') {
       const th = GmailApp.getThreadById(String(p.id || ''));
       if (!th) return json({ error: 'That email is gone.' });
@@ -1715,7 +1731,7 @@ function readThreadForApp(id, markRead) {
       try { atts = m.getAttachments({ includeInlineImages: false }).map((a, j) => ({ i: j, name: a.getName(), type: a.getContentType(), size: a.getSize() })); } catch (e) {}
       return {
         i: msgs.length - Math.min(msgs.length, 15) + i,
-        from: m.getFrom(), to: m.getTo(), cc: m.getCc(),
+        from: m.getFrom(), to: m.getTo(), cc: m.getCc(), replyTo: replyAddr(m),
         date: fmt(m.getDate(), 'EEE MMM d, h:mm a'),
         mine: isMine(addrOf(m.getFrom()), ctx),
         body: cleanBody(m.getPlainBody()),
@@ -1733,7 +1749,7 @@ function readThreadForApp(id, markRead) {
  * address it was sent to when that address is one of your Gmail "Send mail
  * as" aliases (so work replies go from work), otherwise from Gmail.
  */
-function replyFromApp(id, body, all) {
+function replyFromApp(id, body, all, expect) {
   const text = String(body || '').trim();
   if (!text) return { error: 'Nothing to send.' };
   if (text.length > 10000) return { error: 'That reply is too long for here — use Gmail.' };
@@ -1742,6 +1758,8 @@ function replyFromApp(id, body, all) {
   const ctx = senderContext();
   const msgs = th.getMessages();
   const target = msgs.slice().reverse().find(m => !isMine(addrOf(m.getFrom()), ctx)) || msgs[msgs.length - 1];
+  // Finn's draft names who it goes to; if someone else has written since, stop
+  if (expect && replyAddr(target) !== String(expect).toLowerCase() && !isMine(addrOf(target.getFrom()), ctx)) return { error: 'Someone else has written in that conversation since. Open it to check before replying.' };
   const opts = {};
   try {
     const aliases = GmailApp.getAliases().map(a => String(a).toLowerCase());
@@ -1760,6 +1778,45 @@ function replyFromApp(id, body, all) {
   }
   if (all) target.replyAll(text, opts); else target.reply(text, opts);
   return { ok: true, from: opts.from || CFG.email, to: addrOf(target.getFrom()) };
+}
+
+/* where a reply really goes: some mail asks for replies at a different address */
+function replyAddr(m) {
+  let r = '';
+  try { r = addrOf(String(m.getReplyTo() || '').split(',')[0]); } catch (e) {}
+  return r || addrOf(m.getFrom());
+}
+
+/* A new email, sent only after it was read out or shown and you said send. Plain text, from your Gmail. */
+function composeFromApp(to, subject, body) {
+  const list = String(to || '').split(',').map(x => x.trim()).filter(Boolean);
+  if (!list.length || list.length > 5 || list.some(a => !/^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(a))) return { error: 'That needs one to five email addresses.' };
+  const text = String(body || '').trim(), subj = String(subject || '').replace(/\s+/g, ' ').trim();
+  if (!text || !subj) return { error: 'An email needs a subject and some text.' };
+  GmailApp.sendEmail(list.join(','), subj, text);
+  return { ok: true, from: CFG.email, to: list.join(', ') };
+}
+
+/* Addresses you have written to or heard from that match a name, most used first */
+function findPeople(q) {
+  const words = String(q || '').toLowerCase().replace(/[^\p{L}\p{N}@.' -]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 4);
+  if (!words.length || words.join('').length < 2) return [];
+  const ctx = senderContext(), seen = {};
+  const term = words.join(' ');
+  const threads = GmailApp.search('{from:(' + term + ') to:(' + term + ') cc:(' + term + ')}', 0, 25);
+  if (!threads.length) return [];
+  GmailApp.getMessagesForThreads(threads).forEach(msgs => msgs.forEach(m => {
+    const wrote = isMine(addrOf(m.getFrom()), ctx);
+    // names can hold commas, so split only where an address ends
+    [m.getFrom(), m.getTo(), m.getCc()].join(',').split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).forEach(x => {
+      const a = addrOf(x), n = nameOf(x);
+      if (!/@/.test(a) || isMine(a, ctx) || NOISE_FROM.test(a)) return;
+      if (!words.every(w => (n + ' ' + a).toLowerCase().indexOf(w) !== -1)) return;
+      const p = seen[a] = seen[a] || { name: n, addr: a, times: 0, wrote: false };
+      p.times++; if (wrote) p.wrote = true;
+    });
+  }));
+  return Object.keys(seen).map(k => seen[k]).sort((a, b) => (b.wrote - a.wrote) || (b.times - a.times)).slice(0, 8);
 }
 
 /*
@@ -1823,6 +1880,7 @@ function addEventFromApp(p) {
   const opts = p.where ? { location: String(p.where).slice(0, 200) } : {};
   if (p.allday === 'yes' || !p.start) {
     const ev = cal.createAllDayEvent(title, new Date(p.date + 'T12:00:00'), opts);
+    ev.setTag('brief', 'app');
     return { ok: true, id: ev.getId() };
   }
   const hm = x => /^\d{1,2}:\d{2}$/.test(String(x || ''));
@@ -1836,6 +1894,7 @@ function addEventFromApp(p) {
     if (end <= start) end = addDays(end, 1);   // an overnight shift ends tomorrow
   } else end = new Date(start.getTime() + 3600000);
   const ev = cal.createEvent(title, start, end, opts);
+  ev.setTag('brief', 'app');
   return { ok: true, id: ev.getId(), hours: Math.round((end - start) / 360000) / 10 };
 }
 

@@ -1,21 +1,22 @@
 {
   "name": "The Brief",
   "short_name": "Brief",
-  "description": "Your day in one place.",
+  "description": "Your day, your email and your lists.",
   "id": "/",
   "start_url": "/?source=homescreen",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#0E1216",
-  "theme_color": "#0E1216",
+  "background_color": "#F3F1EC",
+  "theme_color": "#F3F1EC",
   "icons": [
     { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
     { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
-    { "name": "Add a task", "url": "/?view=tasks&add=1" },
+    { "name": "Add or ask", "url": "/?add=1" },
+    { "name": "Shopping list", "url": "/?view=lists" },
     { "name": "Today's log", "url": "/?view=log" }
   ]
 }

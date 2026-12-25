@@ -2,6 +2,8 @@ import {
   DB, TZ, bare, txt, sel, msel, dat, notion, queryAll, assertParent, settingsMap,
   upsertSetting, torontoDate, checkAuth, sessionCookie, spendLimited, guessGate, safeEqual, forgetSettings
 } from './_lib.js';
+import { runFinn, finnState, tryFinn, callsFinn, withoutName, claudeBox, pageText, SAYS_SEND, SAYS_DONT, waiting, forgetWaiting, unpackDraft, stamp, DRAFTS, FOR_CLAUDE, forClaude } from './_finn.js';
+import { parse, describe, bestMatch, words, clock, dayLabel, addDays } from '../parse.js';
 
 const PROJECT_STAGES = ['Not started','Applied','Screening','Testing','Interview','References','Medical','Offer','In progress','Blocked','Closed'];
 const REF_TOPICS  = ['Medical','Fishing','Vehicle','Home','Work','Training','Finance','Other'];
@@ -24,6 +26,9 @@ const DEFAULT_SETTINGS = {
   brief_labels:        { value: 'Db/Jobs/Shifts, Db/Banking, Db/Work', about: 'Gmail labels the brief still reads after sorting files them, comma separated' },
   ai_mode:             { value: 'off', about: 'off = free brief built by rules · auto = AI writes it (needs Anthropic credit)' },
   ai_model:            { value: 'claude-sonnet-5', about: 'Model used when ai_mode is auto, and for "Polish with AI"' },
+  finn_mode:           { value: 'off', about: 'Finn, the AI assistant. Turn him on from Tools, Finn. Off, the simple rules answer' },
+  finn_model:          { value: 'openai/gpt-5.4-nano', about: 'The first two use the $5 of credit Vercel gives each month. The Claude ones are paid and need ANTHROPIC_KEY in Vercel' },
+  finn_about:          { value: '', about: 'Anything Finn should always know about you, in your own words' },
   sort_mode:           { value: 'on', about: 'Inbox sorting: on · preview (logs only) · off' },
   sort_every_hours:    { number: 1, about: 'How often inbox sorting runs: 1, 2, 4, 6, 8 or 12 hours' },
   my_addresses:        { value: 'aidanavila63@gmail.com, aidanavila@toronto.ca', about: 'Your email addresses — mail from these is yours, mail to them is to you' },
@@ -45,7 +50,7 @@ const DEFAULT_SETTINGS = {
 };
 
 /* rows the engine writes; shown as status, never as editable settings */
-const STATUS_ROWS = ['engine_last_run', 'engine_last_error', 'sort_last_run', 'sort_backlog', 'ai_spend_month', 'backup_last_run', 'focus_tasks'];
+const STATUS_ROWS = ['engine_last_run', 'engine_last_error', 'sort_last_run', 'sort_backlog', 'ai_spend_month', 'finn_thread', 'finn_outbox', 'backup_last_run', 'focus_tasks'];
 const SCHEDULE_SETTING_NAMES = ['brief_morning_time', 'brief_evening_time', 'weekly_review_time', 'sort_every_hours'];
 
 const firstImageUrl = p => {
@@ -153,7 +158,7 @@ async function engineCall(params) {
   const text = await r.text();
   let j;
   try { j = JSON.parse(text); } catch (e) {
-    throw new Error('The engine answered with a page, not data — redeploy the Apps Script web app (Deploy → Manage deployments → New version)');
+    throw new Error('The engine answered with a page, not data — in Apps Script: Deploy, Manage deployments, New version');
   }
   if (j.error) throw new Error(j.error);
   return j;
@@ -202,6 +207,161 @@ const task = (p, subtaskProgress) => ({
   progress: (subtaskProgress || {})[p.id] || null
 });
 
+/* tasks whose project is "Shopping list", "Packing list"… are list items, not to-dos */
+export const isListItem = t => / list$/i.test(t.project || '');
+
+const joined = list => list.length < 2 ? (list[0] || '') : list.slice(0, -1).join(', ') + ' and ' + list[list.length - 1];
+
+async function runPlan(plan, { day, habitRows, source, said }) {
+  const say = describe(plan, day);
+  if (plan.kind === 'task') {
+    let projectId, project = plan.project;
+    if (project) {
+      const hit = bestMatch(project, (await ACTIONS.projects().catch(() => ({ projects: [] }))).projects, p => p.name);
+      if (hit) { project = hit.name; projectId = hit.id; }
+    }
+    const r = await ACTIONS.addTask({ name: plan.name, due: plan.due, priority: plan.priority, repeat: plan.repeat, project, projectId, source, link: plan.link });
+    return { kind: 'task', id: r.id, undo: true, text: 'Added: ' + plan.name + (say.detail ? ', ' + say.detail : '') + '.' };
+  }
+  if (plan.kind === 'list') {
+    const ids = [];
+    for (const name of plan.items) ids.push((await ACTIONS.addTask({ name, project: plan.list + ' list', source })).id);
+    return { kind: 'list', ids, undo: true, text: joined(plan.items) + ' added to your ' + plan.list.toLowerCase() + ' list.' };
+  }
+  if (plan.kind === 'event') {
+    try {
+      const r = await ACTIONS.addEvent({ title: plan.title, date: plan.date, start: plan.start, end: plan.end, where: plan.where, allDay: !plan.start, shift: plan.shift });
+      return { kind: 'event', id: r.id || '', undo: !!r.id, text: (plan.shift ? 'Shift added: ' : 'On your calendar: ') + plan.title + ', ' + say.detail + '.' };
+    } catch (e) {
+      // the calendar goes through the engine; if that is down, the words are still kept
+      const r = await ACTIONS.addTask({ name: 'Add to calendar: ' + said, due: plan.date, source });
+      return { kind: 'task', id: r.id, undo: true, failed: true, text: 'The calendar could not be reached, so I saved it as a task instead: ' + said + '.' };
+    }
+  }
+  if (plan.kind === 'habit') {
+    const row = plan.unknown ? null : habitRows.find(p => txt(p.properties.Name) === plan.name);
+    if (!row) return { kind: 'none', text: 'You have no habit called ' + plan.name + '. ' + (habitRows.length ? 'Yours are ' + joined(habitRows.map(p => txt(p.properties.Name))) + '.' : 'Add one on the Log tab.') };
+    await ACTIONS.toggleHabit({ habitId: row.id, date: day, on: true });
+    return { kind: 'habit', id: row.id, date: day, undo: true, text: plan.name + ' ticked for ' + dayLabel(day, torontoDate()) + '.' };
+  }
+  if (plan.kind === 'complete') {
+    const open = (await openTasks());
+    const hit = bestMatch(plan.q, open, t => t.name);
+    if (!hit) {
+      const near = open.filter(t => words(plan.q).some(w => words(t.name).includes(w))).slice(0, 3);
+      return { kind: 'none', text: near.length ? 'More than one task could be that: ' + joined(near.map(t => t.name)) + '. Say a bit more of the name.' : 'No open task matches ' + plan.q + '.' };
+    }
+    const r = await ACTIONS.setStatus({ id: hit.id, status: 'Done' });
+    return { kind: 'complete', id: hit.id, spawned: r.spawned || '', undo: true, text: 'Done: ' + hit.name + '.' + (r.spawned ? ' The next one is added.' : '') };
+  }
+  if (plan.kind === 'note') {
+    const r = await ACTIONS.appendNote({ text: plan.text, date: day });
+    return { kind: 'note', date: day, line: r.line, undo: true, text: "Added to today's note." };
+  }
+  if (plan.kind === 'fact') {
+    const r = await ACTIONS.addInfo({ name: plan.name, value: plan.value, category: plan.sensitive ? 'IDs & numbers' : 'Other', sensitive: plan.sensitive });
+    return { kind: 'fact', id: r.id, undo: true, text: plan.name + ' saved to Records' + (plan.sensitive ? ', hidden behind your password.' : ': ' + plan.value + '.') };
+  }
+  return Object.assign({ kind: 'answer', topic: plan.topic }, await answer(plan, day));
+}
+
+/* one row of any table in the shape the Database tab shows; Sensitive values never leave here */
+const KIND_NAMES = { ref: 'Reference', info: 'Info', certs: 'Certification', tasks: 'Task',
+  log: 'Daily log', briefs: 'Brief', today: 'Day', habits: 'Habit', projects: 'Project' };
+const NOT_SHOWN = { today: true, settings: true, devices: true, attention: true };
+function entryOf(p, kindOverride) {
+  const kind = kindOverride || Object.keys(DB).find(k => bare(DB[k]) === bare((p.parent || {}).database_id));
+  if (!kind || NOT_SHOWN[kind]) return null;
+  const props = p.properties || {};
+  const titleKey = Object.keys(props).find(k => props[k].type === 'title') || (props.Name ? 'Name' : '');
+  const sensitive = kind === 'info' && !!(props.Sensitive || {}).checkbox;
+  const extra = sensitive ? '\u{1F512} Sensitive — open Records to view'
+    : (txt(props.Summary) || txt(props.Value) || txt(props.Headline) || txt(props['Next step']) || txt(props.Note) || txt(props.Notes) || '');
+  return {
+    id: p.id, kind: KIND_NAMES[kind] || kind, name: titleKey ? txt(props[titleKey]) : '(untitled)', line: extra.slice(0, 160),
+    topic: sel(props.Topic) || sel(props.Category) || sel(props.Body) || (kind === 'projects' ? sel(props.Stage) : '') || '',
+    tags: msel(props.Tags), phone: (props.Phone || {}).phone_number || '',
+    url: sensitive ? '' : (p.url || ''), edited: p.last_edited_time || '',
+    image: sensitive ? '' : firstImageUrl(props.Files)
+  };
+}
+
+async function openTasks() {
+  const rows = await queryAll(DB.tasks, { filter: { or: ['Open', 'Waiting', 'Blocked'].map(s => ({ property: 'Status', select: { equals: s } })) } });
+  return rows.map(p => task(p));
+}
+
+/* answers are read out loud as well as shown, so: short, and facts only */
+async function answer({ topic, q }, day) {
+  const count = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
+  if (topic === 'day') return { text: (await ACTIONS.speak()).text };
+  if (topic === 'tasks') {
+    const open = (await openTasks()).filter(t => !isListItem(t) && !t.parent);
+    if (!open.length) return { text: 'No open tasks.' };
+    const due = open.filter(t => t.due && t.due <= day);
+    const top = due.concat(open.filter(t => !due.includes(t)).sort((a, b) => (a.due || '9').localeCompare(b.due || '9'))).slice(0, 6);
+    return { text: count(open.length, 'open task') + (due.length ? ', ' + due.length + ' due today or overdue' : '') + ': ' + joined(top.map(t => t.name)) + (open.length > top.length ? ', and ' + (open.length - top.length) + ' more' : '') + '.' };
+  }
+  if (topic === 'list') {
+    const mine = (await openTasks()).filter(t => (t.project || '').toLowerCase() === (q + ' list').toLowerCase());
+    return { text: mine.length ? q + ' list: ' + joined(mine.map(t => t.name)) + '.' : 'Your ' + q.toLowerCase() + ' list is empty.' };
+  }
+  if (topic === 'habits') {
+    const b = await ACTIONS.bootstrap({ date: day });
+    const left = b.habits.filter(h => !h.done).map(h => h.name);
+    return { text: !b.habits.length ? 'No habits set up yet.' : left.length ? 'Still to do: ' + joined(left) + '.' : 'All ' + b.habits.length + ' habits are done today.' };
+  }
+  if (topic === 'week' || topic === 'tomorrow') {
+    const w = await ACTIONS.week({ days: 7 });
+    const next = addDays(day, 1);
+    const evs = (w.events || []).filter(e => topic === 'week' || e.date === next);
+    const when = topic === 'week' ? 'in the next seven days' : 'tomorrow';
+    if (!evs.length) return { text: 'Nothing booked ' + when + '.' };
+    const line = e => (topic === 'week' ? dayLabel(e.date, day) + ' ' : '') + (e.allDay ? 'all day' : 'at ' + (/^\d/.test(e.start || '') && /:/.test(e.start) ? clock(e.start) : e.startLabel)) + ', ' + e.title.replace(/^Shift\s*[—–-]\s*/i, 'Shift at ');
+    return { text: count(evs.length, 'thing') + ' booked ' + when + ': ' + evs.slice(0, 8).map(line).join('; ') + (evs.length > 8 ? '; and ' + (evs.length - 8) + ' more' : '') + '.' };
+  }
+  if (topic === 'pay') {
+    const h = (await ACTIONS.week({ days: 7 })).hours || {};
+    const bits = [];
+    if (h.period) bits.push(count(h.period.hours, 'hour') + ' over ' + count(h.period.shifts, 'shift') + ' since ' + h.period.since + (h.period.estPay ? ', about $' + h.period.estPay + ' before tax' : '') + '. Payday is ' + h.period.payday + '.');
+    else bits.push('Payday is not set — add a payday you remember in Settings.');
+    if (h.next7) bits.push(count(h.next7.hours, 'hour') + ' of shifts in the next seven days.');
+    return { text: bits.join(' ') };
+  }
+  if (topic === 'certs') {
+    const certs = (await queryAll(DB.certs)).map(p => ({ name: txt(p.properties.Name), status: sel(p.properties.Status),
+      expires: dat(p.properties.Expires) || expiryOf(dat(p.properties['Certified on']), (p.properties['Valid months'] || {}).number) }))
+      .filter(c => c.status !== 'Retired' && c.expires).sort((a, b) => a.expires.localeCompare(b.expires));
+    if (!certs.length) return { text: 'No certifications with an expiry date are saved.' };
+    const asked = words(q).filter(w => !/^(cert\w*|recert\w*|renew\w*|expir\w*|lapsed?|next|due|need|soon|first|before|date)$/.test(w));
+    const named = asked.length ? certs.filter(c => asked.every(w => c.name.toLowerCase().includes(w.slice(0, 5)))) : [];
+    if (asked.length && !named.length) return { text: 'No certification matches ' + asked.join(' ') + '. The next to expire is ' + certs[0].name + ', ' + dayLabel(certs[0].expires, day) + '.' };
+    return { text: (named.length ? named : certs).slice(0, 4).map(c => c.name + (c.expires < day ? ' expired ' : ' expires ') + dayLabel(c.expires, day)).join('. ') + '.' };
+  }
+  if (topic === 'weather') {
+    const s = await settingsMap().catch(() => ({}));
+    const [lat, lon] = String((s.weather_location || {}).value || '43.6532,-79.3832').split(',').map(x => encodeURIComponent(x.trim()));
+    const r = await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + lat + '&longitude=' + lon + '&current=temperature_2m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,snowfall_sum&timezone=America%2FToronto&forecast_days=2');
+    const d = await r.json();
+    if (!d.daily) throw new Error('The forecast could not be reached');
+    const i = /tomorrow/i.test(q) ? 1 : 0, v = k => Math.round(d.daily[k][i]);
+    return { text: (i ? 'Tomorrow: ' : 'Now ' + Math.round(d.current.temperature_2m) + ' degrees. Today: ') + 'high ' + v('temperature_2m_max') + ', low ' + v('temperature_2m_min') + ', ' + v('precipitation_probability_max') + '% chance of ' + (d.daily.snowfall_sum[i] > 0 ? 'snow' : 'rain') + '.' };
+  }
+  if (topic === 'mail') {
+    const query = q || 'is:unread in:inbox';
+    const r = await ACTIONS.searchMail({ q: query });
+    const list = (r.results || []).slice(0, 5);
+    if (!list.length) return { text: q ? 'No email found for ' + q + '.' : 'No unread email in your inbox.' };
+    return { text: (q ? 'Newest for ' + q + ': ' : 'Newest unread: ') + list.slice(0, 3).map(m => m.subject + (m.from ? ', from ' + m.from : '')).join('; ') + '.', mail: list };
+  }
+  if (!q) return { text: 'Try asking about your day, week, tasks, email, hours, certifications or the weather.' };
+  const r = await ACTIONS.search({ q });
+  const list = (r.results || []).slice(0, 5);
+  if (!list.length) return { text: 'Nothing saved matches ' + q + '.' };
+  const first = list[0];
+  return { text: first.name + (first.line ? ': ' + first.line.replace('\u{1F512} ', '') : '') + '.' + (list.length > 1 ? ' ' + (list.length - 1) + ' more in Find.' : ''), results: list.map(x => ({ kind: x.kind, name: x.name, line: x.line, url: x.url })) };
+}
+
 const ACTIONS = {
 
   /* sign-in: the passcode header already passed checkAuth; hand back a cookie */
@@ -215,7 +375,7 @@ const ACTIONS = {
     return { ok: true };
   },
 
-  async bootstrap({ date }) {
+  async bootstrap({ date }, req) {
     const day = date || torontoDate();
     const [habits, logRow, openRows, review, briefs, settings, allSubtasks] = await Promise.all([
       notion(`databases/${DB.habits}/query`, 'POST', { filter: { property: 'Active', checkbox: { equals: true } } }),
@@ -268,6 +428,7 @@ const ACTIONS = {
         evening: val('brief_evening_time') || '19:00',
         weatherLoc: val('weather_location') || '43.6532,-79.3832',
         aiMode: val('ai_mode') || 'off',
+        finn: finnState(settings, req),
         sortMode: val('sort_mode') || 'on'
       },
       status: {
@@ -318,7 +479,7 @@ const ACTIONS = {
       next: next ? next.start + ' ' + next.title : 'Nothing else booked',
       mustKnow: (P.mustKnow || []).length,
       coverageOpen: (P.coverage || []).filter(c => !c.settled).length,
-      openTasks: b.open.length,
+      openTasks: b.open.filter(t => !isListItem(t)).length,
       review: b.review.length,
       habitsLeft: b.habits.filter(h => !h.done).map(h => h.name),
       payday: (P.payday && P.payday.line) || '',
@@ -426,6 +587,136 @@ const ACTIONS = {
     return { text: bits.join(' '), summary: sum };
   },
 
+  /* ---------- the assistant: one sentence in, done, and a sentence back ---------- */
+
+  /*
+   * Used by the + button, Siri and the Share Sheet. `text` may hold several
+   * lines; each is handled on its own. Reads the sentence with the same rules
+   * the app shows while you type (parse.js). No AI, so it costs nothing.
+   * When Finn is set up he gets the message first, and the rules are what is
+   * left if he can't be reached.
+   * Returns { text, items } — text is what Siri reads out, items carry what
+   * undoAssist needs to take each one back.
+   */
+  async assist({ text, today, source, plain }, req) {
+    const lines = String(text || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 20);
+    if (!lines.length) throw new Error('nothing to add — say or type something');
+    // a sentence saved offline keeps the day it was written, so "tomorrow" stays right
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(String(today || '')) ? today : torontoDate();
+    const msg = forClaude(withoutName(lines.join('\n')));
+    if (msg) {
+      if (!msg.words) return { text: 'What should I tell Claude? Say it all in one go, starting with tell Claude.', items: [] };
+      const first = msg.words.split('\n')[0];
+      const r = await ACTIONS.addTask({ name: first.length > 90 ? first.slice(0, 89) + '…' : first, project: FOR_CLAUDE, details: msg.words, source: source === 'app' ? '' : 'Shortcut' });
+      return { text: 'Message left for Claude.', items: [{ kind: 'claude', id: r.id, undo: true, text: 'Message left for Claude.' }] };
+    }
+    // sending an email is decided here, by his own words, before any AI sees them
+    const word = lines.length === 1 ? withoutName(lines[0]) : '';
+    if (SAYS_SEND.test(word) || SAYS_DONT.test(word)) {
+      forgetSettings();
+      const w = waiting(await settingsMap());
+      if (!w) return { text: SAYS_DONT.test(word) ? 'Nothing was going to be sent.' : 'No email is waiting to be sent. Drafts are under Tasks.', items: [] };
+      await forgetWaiting();
+      if (SAYS_DONT.test(word)) return { text: 'Not sent. The draft is still in Tasks.', items: [] };
+      const r = await ACTIONS.sendDraft({ id: w.id, mark: w.mark });
+      return { text: 'Sent to ' + r.to + '.', items: [{ kind: 'sent', id: w.id, text: 'Sent.' }] };
+    }
+    const habitRows = await notion(`databases/${DB.habits}/query`, 'POST', { filter: { property: 'Active', checkbox: { equals: true } } })
+      .then(r => r.results).catch(() => []);
+    const habits = habitRows.map(p => txt(p.properties.Name));
+    const named = callsFinn(lines[0]);
+    let missed = '';
+    const state = finnState(await settingsMap().catch(() => ({})), req);
+    if (state === 'on' && source !== 'offline') {
+      try { return await runFinn({ text: lines.join('\n'), day, source: source === 'app' ? '' : 'Shortcut', spoken: !!plain, habitRows, req }, { ACTIONS, runPlan, answer, openTasks, engineCall, trackAppSpend }); }
+      catch (e) { console.error('finn', e); missed = 'Finn could not help: ' + String(e.message || e) + '. '; }
+    } else if (named) missed = state === 'off' ? 'Finn is switched off. ' : 'Finn is not set up yet. ';
+    if (named) { lines[0] = withoutName(lines[0]); if (!lines[0]) lines.shift(); if (!lines.length) return { text: missed.trim() || 'Finn is here. What do you need?', items: [] }; }
+    const items = [];
+    for (const line of lines) {
+      const plan = parse(line, { today: day, habits });
+      if (!plan) continue;
+      try { items.push(await runPlan(plan, { day, habitRows, source: source === 'app' ? '' : 'Shortcut', said: line })); }
+      catch (e) {
+        if (lines.length === 1) throw e;
+        items.push({ kind: 'failed', text: 'Not saved: ' + line + '. ' + String(e.message || e) });
+      }
+    }
+    if (!items.length) throw new Error('nothing to add — say or type something');
+    return { text: missed + items.map(i => i.text).join(' '), items, missed: missed.trim() };
+  },
+
+  /* Finn's page: is he on, what he has cost, and what is waiting with Claude */
+  async finn({ turn }, req) {
+    forgetSettings();
+    let s = await settingsMap();
+    if (turn === 'on') { await trackAppSpend(await tryFinn(s, req)); await upsertSetting('finn_mode', { value: 'on' }); s = await settingsMap(); }
+    if (turn === 'off') { await upsertSetting('finn_mode', { value: 'off' }); s = await settingsMap(); }
+    const spend = s.ai_spend_month || {};
+    return { state: finnState(s, req), model: (s.finn_model || {}).value || 'openai/gpt-5.4-nano', cap: (s.ai_budget_month || {}).number ?? 5,
+      spent: spend.value === torontoDate().slice(0, 7) ? spend.number || 0 : 0, claude: await claudeBox(await openTasks()) };
+  },
+
+  /* the text kept inside a task, such as a reply Finn drafted */
+  async taskText({ id }) {
+    await assertParent(id, ['tasks']);
+    return unpackDraft(await pageText(id));
+  },
+
+  /*
+   * Send a draft Finn wrote. Called by "send it" (with the mark of the words
+   * that were read back) or by the Send button (with what is on the screen).
+   * The task is ticked first, so a second tap or a repeated Shortcut can't
+   * send it twice.
+   */
+  async sendDraft({ id, mark, to, subject, body }) {
+    const page = await assertParent(id, ['tasks']);
+    if (txt(page.properties.Project) !== DRAFTS || page.archived || page.in_trash) throw new Error('that draft is gone');
+    if (sel(page.properties.Status) === 'Done') throw new Error('that email was already sent');
+    if (spendLimited('mail-reply', 60)) throw new Error('That is a lot of email today — use Gmail');
+    const packed = await pageText(id), d = unpackDraft(packed);
+    if (mark && stamp(packed) !== mark) throw new Error('that draft was changed after it was read to you, so it was not sent. Check it in Tasks');
+    if (typeof body === 'string') { d.text = body.trim(); if (to) d.to = String(to); if (subject) d.subject = String(subject); }
+    const thread = txt(page.properties.ThreadId);
+    if (!d.text || (!thread && (!d.to || !d.subject))) throw new Error('that needs an address, a subject and some text');
+    await ACTIONS.setStatus({ id, status: 'Done' });
+    try {
+      const r = await engineCall(thread
+        ? { action: 'reply', id: thread, body: d.text.slice(0, 5000), all: d.all ? 'yes' : 'no', expect: d.to.includes(',') ? '' : d.to }
+        : { action: 'compose', to: d.to, subject: d.subject, body: d.text.slice(0, 5000) });
+      return { ok: true, to: r.to || d.to, from: r.from || '' };
+    } catch (e) {
+      await ACTIONS.setStatus({ id, status: 'Open' }).catch(() => {});
+      const why = String(e.message || e);
+      if (/^unknown action$/.test(why)) throw new Error('new emails need the newest Code.gs in Apps Script. The draft is still in Tasks');
+      if (/answered with a page|fetch failed|terminated|timeout/i.test(why)) throw new Error('it may not have gone out. Check Sent in Gmail before trying again');
+      throw e;
+    }
+  },
+
+  async undoAssist({ item }) {
+    const i = item || {};
+    if (['task', 'draft', 'claude'].includes(i.kind)) { await ACTIONS.dropTask({ id: i.id }); if (i.kind === 'draft') await forgetWaiting(); }
+    else if (i.kind === 'change') {
+      if ((i.was || {}).due !== undefined) await ACTIONS.setDue({ id: i.id, due: i.was.due });
+      if ((i.was || {}).priority !== undefined) await ACTIONS.setTaskPriority({ id: i.id, priority: i.was.priority });
+    }
+    else if (i.kind === 'list') for (const id of (i.ids || []).slice(0, 30)) await ACTIONS.dropTask({ id, withSubtasks: false });
+    else if (i.kind === 'habit') await ACTIONS.toggleHabit({ habitId: i.id, date: i.date, on: false });
+    else if (i.kind === 'complete') await ACTIONS.undoDone({ id: i.id, spawned: i.spawned });
+    else if (i.kind === 'fact') await ACTIONS.dropInfo({ id: i.id });
+    else if (i.kind === 'event') await engineCall({ action: 'dropevent', id: String(i.id || '') });
+    else if (i.kind === 'note') {
+      const row = await findOrCreateLogRow(i.date || torontoDate());
+      const kept = txt(row.properties.Note).split('\n');
+      const at = kept.lastIndexOf(String(i.line || ''));
+      if (at < 0) throw new Error('that line is missing from the note — it may have been edited');
+      kept.splice(at, 1);
+      await notion('pages/' + row.id, 'PATCH', { properties: { Note: { rich_text: [{ text: { content: kept.join('\n') } }] } } });
+    } else throw new Error('nothing to undo');
+    return { ok: true };
+  },
+
   /* ---------- attention: Seen, Snooze, Mute, Always show ---------- */
 
   async ack({ id, threadId }) {
@@ -477,35 +768,68 @@ const ACTIONS = {
     };
   },
 
+  /* ---------- the Database tab ---------- */
+
+  /* the shelves you can leaf through, in one call */
+  async library() {
+    const [ref, info, projects, certs] = await Promise.all([queryAll(DB.ref), queryAll(DB.info), queryAll(DB.projects), queryAll(DB.certs)]);
+    const byName = (a, b) => a.name.localeCompare(b.name);
+    return {
+      ref: ref.map(p => entryOf(p, 'ref')).sort(byName),
+      info: info.map(p => entryOf(p, 'info')).sort(byName),
+      projects: projects.map(p => entryOf(p, 'projects')).sort((a, b) => b.edited.localeCompare(a.edited)),
+      certs: certs.filter(p => sel(p.properties.Status) !== 'Retired').map(p => entryOf(p, 'certs')).sort(byName)
+    };
+  },
+
+  /* the long shelves, read only when opened */
+  async browse({ kind }) {
+    if (kind === 'notes') {
+      const rows = await queryAll(DB.log, { filter: { property: 'Note', rich_text: { is_not_empty: true } }, sorts: [{ property: 'Day', direction: 'descending' }] });
+      return { rows: rows.map(p => ({ id: p.id, name: '', day: (dat(p.properties.Day) || txt(p.properties.Name)).slice(0, 10), line: txt(p.properties.Note) })).filter(r => r.line && r.day) };
+    }
+    if (kind === 'briefs') {
+      const r = await notion(`databases/${DB.briefs}/query`, 'POST', { sorts: [{ property: 'Day', direction: 'descending' }], page_size: 100 });
+      return { rows: r.results.map(p => entryOf(p, 'briefs')) };
+    }
+    if (kind === 'done') return { rows: (await ACTIONS.doneTasks({ days: 90 })).tasks.map(t => ({ id: t.id, name: t.name, day: t.doneAt, topic: t.project })) };
+    throw new Error('needs a shelf: notes, briefs or done');
+  },
+
+  /* finished lately; Done tasks leave Notion after task_archive_days */
+  async doneTasks({ days }) {
+    const from = torontoDate(-Math.max(1, Math.min(Number(days) || 30, 365)));
+    const rows = await queryAll(DB.tasks, { filter: { and: [
+      { property: 'Status', select: { equals: 'Done' } }, { property: 'Done at', date: { on_or_after: from } }
+    ] }, sorts: [{ property: 'Done at', direction: 'descending' }] });
+    return { tasks: rows.map(p => ({ id: p.id, name: txt(p.properties.Name), project: txt(p.properties.Project),
+      doneAt: new Date(dat(p.properties['Done at'])).toLocaleDateString('en-CA', { timeZone: TZ }) })).filter(t => !isListItem(t)) };
+  },
+
+  /* one past day: which habits, and its note. Looking never makes a row */
+  async logDay({ date }) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))) throw new Error('needs a date');
+    const q = await notion(`databases/${DB.log}/query`, 'POST', {
+      filter: { or: [{ property: 'Day', date: { equals: date } }, { property: 'Name', title: { equals: date } }] },
+      sorts: [{ timestamp: 'created_time', direction: 'ascending' }], page_size: 1
+    });
+    const row = q.results[0];
+    return { date, done: row ? ((row.properties['Habits done'] || {}).relation || []).map(r => r.id) : [], note: row ? txt(row.properties.Note) : '' };
+  },
+
+  async setDue({ id, due }) {
+    if (due && !/^\d{4}-\d{2}-\d{2}$/.test(String(due))) throw new Error('needs a date');
+    await assertParent(id, ['tasks']);
+    await notion('pages/' + id, 'PATCH', { properties: { Due: due ? { date: { start: due } } : { date: null } } });
+    return { ok: true };
+  },
+
   /* ---------- search across everything ---------- */
 
   async search({ q, category }) {
     const query = String(q || '').trim();
     const cat = String(category || '').trim();
     if (query.length < 2 && !cat) return { results: [] };
-
-    const owned = {};
-    Object.keys(DB).forEach(k => owned[bare(DB[k])] = k);
-    const label = { ref: 'Reference', info: 'Info', certs: 'Certification', tasks: 'Task',
-      log: 'Daily log', briefs: 'Brief', today: 'Day', habits: 'Habit', projects: 'Project' };
-    const hidden = { today: true, settings: true, devices: true, attention: true };
-    const toResult = (p, kindOverride) => {
-      const kind = kindOverride || owned[bare((p.parent || {}).database_id)];
-      if (!kind || hidden[kind]) return null;
-      const props = p.properties || {};
-      const titleKey = Object.keys(props).find(k => props[k].type === 'title');
-      const name = titleKey ? txt(props[titleKey]) : '(untitled)';
-      const sensitive = kind === 'info' && !!(props.Sensitive || {}).checkbox;
-      const extra = sensitive ? '\u{1F512} Sensitive — open Info to view'
-        : (txt(props.Summary) || txt(props.Value) || txt(props.Headline) || txt(props.Note) || txt(props.Notes) || '');
-      return {
-        id: p.id, kind: label[kind] || kind, name: name, line: extra.slice(0, 160),
-        topic: sel(props.Topic) || sel(props.Category) || sel(props.Body) || '',
-        tags: msel(props.Tags),
-        url: sensitive ? '' : (p.url || ''), edited: p.last_edited_time || '',
-        image: sensitive ? '' : firstImageUrl(props.Files)
-      };
-    };
 
     const seen = {}, out = [];
     const add = item => { if (item && item.id && !seen[item.id]) { seen[item.id] = true; out.push(item); } };
@@ -514,14 +838,14 @@ const ACTIONS = {
         notion(`databases/${DB.ref}/query`, 'POST', { filter: { property: 'Topic', select: { equals: name } }, page_size: 40 }).catch(() => ({ results: [] })),
         notion(`databases/${DB.info}/query`, 'POST', { filter: { property: 'Category', select: { equals: name } }, page_size: 40 }).catch(() => ({ results: [] }))
       ]);
-      refs.results.forEach(p => add(toResult(p, 'ref')));
-      infos.results.forEach(p => add(toResult(p, 'info')));
+      refs.results.forEach(p => add(entryOf(p, 'ref')));
+      infos.results.forEach(p => add(entryOf(p, 'info')));
     };
 
     if (cat) await byCategory(cat);
     if (query.length >= 2) {
       const r = await notion('search', 'POST', { query, filter: { value: 'page', property: 'object' }, page_size: 40 }, '2026-03-11');
-      r.results.forEach(p => add(toResult(p)));
+      r.results.forEach(p => add(entryOf(p)));
       if (!cat) {
         const cats = await ACTIONS.categories().catch(() => ({ refTopics: REF_TOPICS, infoCats: INFO_CATS }));
         const ql = query.toLowerCase();
@@ -532,7 +856,7 @@ const ACTIONS = {
       const tagged = await notion(`databases/${DB.ref}/query`, 'POST', {
         filter: { property: 'Tags', multi_select: { contains: query } }, page_size: 40
       }).catch(() => ({ results: [] }));
-      tagged.results.forEach(p => add(toResult(p, 'ref')));
+      tagged.results.forEach(p => add(entryOf(p, 'ref')));
     }
     out.sort((a, b) => {
       const rank = x => x.kind === 'Reference' ? 0 : (x.kind === 'Info' ? 1 : 2);
@@ -850,7 +1174,7 @@ const ACTIONS = {
     return { ok: true, habit: txt(matches[0].properties.Name), on: r.on };
   },
 
-  async addTask({ name, project, parent, priority, due, projectId, repeat, source, link, threadId }) {
+  async addTask({ name, project, parent, priority, due, projectId, repeat, source, link, threadId, details }) {
     if (!String(name || '').trim()) throw new Error('needs a name');
     const props = {
       Name: { title: [{ text: { content: String(name).trim().slice(0, 190) } }] },
@@ -868,7 +1192,10 @@ const ACTIONS = {
       props.ThreadId = { rich_text: [{ text: { content: String(threadId) } }] };
       props.Source = { select: { name: 'Email' } };
     }
-    const p = await notion('pages', 'POST', { parent: { database_id: DB.tasks }, properties: props });
+    const body = { parent: { database_id: DB.tasks }, properties: props };
+    if (details) body.children = String(details).slice(0, 9000).split('\n').slice(0, 90)
+      .map(l => ({ object: 'block', type: 'paragraph', paragraph: { rich_text: (l.match(/[^]{1,1900}/g) || []).map(c => ({ type: 'text', text: { content: c } })) } }));
+    const p = await notion('pages', 'POST', body);
     return { id: p.id };
   },
 
@@ -945,8 +1272,10 @@ const ACTIONS = {
    * add-only. A reminder already sent (same title, Source Shortcut) only
    * has its due date updated; nothing is ever closed or deleted here.
    */
-  async syncReminders({ reminders }) {
-    const list = Array.isArray(reminders) ? reminders.slice(0, 100) : [];
+  async syncReminders({ reminders, text }) {
+    // a Shortcut can send a proper list, or just the titles joined with new lines
+    const list = Array.isArray(reminders) ? reminders.slice(0, 100)
+      : String(text || (typeof reminders === 'string' ? reminders : '')).split(/\r?\n/).map(title => ({ title })).slice(0, 100);
     let created = 0, updated = 0, skipped = 0;
     for (const r of list) {
       const title = String((r && (r.title || r.Title || r.name)) || '').trim().slice(0, 190);
@@ -967,7 +1296,7 @@ const ACTIONS = {
         created++;
       }
     }
-    return { created, updated, skipped };
+    return { created, updated, skipped, text: created ? created + ' new from Reminders.' : 'Nothing new in Reminders.' };
   },
 
   /* browser errors, to Vercel's logs — capped so a loop can't flood them */
@@ -1028,9 +1357,10 @@ const ACTIONS = {
     if (!line) throw new Error('nothing to add');
     const row = await findOrCreateLogRow(date || torontoDate());
     const time = new Date().toLocaleTimeString('en-CA', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
-    const note = [txt(row.properties.Note).trim(), time + ' — ' + line].filter(Boolean).join('\n').slice(-1900);
+    const full = time + ' — ' + line.replace(/\s*\n\s*/g, ' ');
+    const note = [txt(row.properties.Note).trim(), full].filter(Boolean).join('\n').slice(-1900);
     await notion('pages/' + row.id, 'PATCH', { properties: { Note: { rich_text: [{ text: { content: note } }] } } });
-    return { ok: true };
+    return { ok: true, line: full };
   },
 
   async addHabit({ name }) {
@@ -1052,17 +1382,23 @@ const ACTIONS = {
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
+  const { action, plain, ...args } = req.body || {};
+  // plain: the answer as bare text, so a Shortcut can hand it straight to Siri
+  const reply = (code, body) => {
+    if (!plain) return res.status(code).json(body);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    return res.status(code).send(String(body.text || (body.error ? 'That did not work: ' + body.error + '.' : 'Done.')));
+  };
   const denied = checkAuth(req);
-  if (denied) return res.status(denied[0]).json({ error: denied[1] });
-  const { action, ...args } = req.body || {};
+  if (denied) return reply(denied[0], { error: denied[1] });
   const fn = Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
-  if (!fn) return res.status(400).json({ error: 'unknown action: ' + action });
+  if (!fn) return reply(400, { error: 'unknown action: ' + action });
   try {
-    res.status(200).json(await fn(args, req, res));
+    reply(200, await fn(action === 'assist' ? { ...args, plain } : args, req, res));
   } catch (e) {
     console.error(action, e);
     const msg = String(e.message || e);
-    res.status(/bad id|not part of The Brief|needs|missing|matched|bad status|bad stage|nothing to/.test(msg) ? 400 : 500).json({ error: msg });
+    reply(/bad id|not part of The Brief|needs|missing|matched|bad status|bad stage|nothing to/.test(msg) ? 400 : 500, { error: msg });
   }
 }
 

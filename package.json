@@ -1,6 +1,6 @@
 {
   "name": "the-brief",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "dependencies": {
@@ -10,6 +10,6 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node engine/tests/rules.test.cjs && node engine/tests/links.test.cjs && node engine/tests/sim.test.cjs && node tests/api.test.mjs && node tests/actions.test.mjs && for f in api/*.js sw.js; do node --check $f; done"
+    "test": "node engine/tests/rules.test.cjs && node engine/tests/links.test.cjs && node engine/tests/sim.test.cjs && node tests/parse.test.mjs && node tests/api.test.mjs && node tests/actions.test.mjs && node tests/finn.test.mjs && for f in api/*.js sw.js parse.js; do node --check $f; done"
   }
 }
