@@ -248,6 +248,19 @@ details.hid:not([open]){display:none}
 #mail details.msg summary{list-style:none;cursor:pointer;min-height:44px}#mail details.msg summary::-webkit-details-marker{display:none}
 #mail .att{display:inline-flex;gap:6px;align-items:center;border:none;border-radius:99px;padding:0 14px;min-height:42px;margin:10px 8px 0 0;font-size:14.5px;background:var(--card2)}
 #mail .mfoot{border-top:1px solid var(--line);padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--card)}#mail textarea{min-height:90px}
+#prev{position:fixed;inset:0;z-index:50;background:var(--bg);display:none;flex-direction:column;padding-top:env(safe-area-inset-top)}#prev.on{display:flex}
+#prev .phead h2{font-size:19px;font-family:inherit;font-weight:600;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}
+#prev .pvtabs{display:flex;gap:8px;overflow-x:auto;padding:2px 16px 10px;flex:none;scrollbar-width:none}
+#prev .pvtabs button{flex:none;border:none;border-radius:99px;min-height:44px;padding:0 16px;background:var(--card2);font-size:15px}#prev .pvtabs button.on{background:var(--accent);color:var(--on);font-weight:600}
+#prev .pvbody{flex:1;overflow:auto;-webkit-overflow-scrolling:touch;background:var(--card2)}#prev .pvbody>.spin,#prev .pvbody>.card{margin:16px}
+#prev .pvpaper{background:#fff;color:#1D1F21;min-height:100%;min-width:100%;width:max-content}#prev .pvpaper.text,#prev .pvpaper.doc{width:auto;padding:18px 16px 28px;font-size:16px;line-height:1.5;overflow-wrap:anywhere}#prev .pvpaper.text{white-space:pre-wrap}
+#prev .pvnote{padding:16px;font-size:15px;color:#5A5C5D;position:sticky;left:0;max-width:92vw}
+.pvsheet{border-collapse:collapse;table-layout:fixed;font-size:13px;line-height:1.3}.pvsheet td,.pvsheet th{border:1px solid #D9DADA;padding:3px 5px;height:24px;vertical-align:bottom;white-space:nowrap;overflow:hidden}
+.pvsheet td.w{white-space:pre-wrap;overflow-wrap:break-word}.pvsheet td.o{overflow:visible}.pvsheet th{position:sticky;left:0;z-index:1;background:#F0F0EF;color:#5A5C5D;font-weight:400;font-size:11px;text-align:center;padding:3px 1px}
+.doc p{margin:0 0 9px}.doc h1,.doc h2,.doc h3,.doc h4{margin:16px 0 8px;line-height:1.25;font-size:19px}.doc h1{font-size:24px}.doc h2{font-size:21px}.doc img{max-width:100%;height:auto}.doc a{color:inherit;text-decoration:underline}.doc .li{display:flex;gap:9px;margin-bottom:5px}.doc .pvscroll{overflow-x:auto;margin:10px 0}.doc table{border-collapse:collapse;min-width:100%}.doc td{border:1px solid #C9CACA;padding:6px 8px;vertical-align:top;min-width:64px}.doc td p{margin:0}
+#prev .pvpdf{padding:10px 0;min-width:100%;width:max-content}#prev .pvpdf div{background:#fff;margin:0 auto 10px}#prev .pvpdf canvas{display:block;width:100%;height:100%}
+#prev .pvimg{display:block;width:100%}
+#prev .mfoot{display:flex;gap:10px;align-items:center;border-top:1px solid var(--line);padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--card)}#prev .mfoot .btn{margin:0}#prev .mfoot .grow{flex:1}#prev .mfoot .zoom{background:var(--card2);width:46px;padding:0;font-size:21px}
 
 #gate{padding:24vh 26px 40px;max-width:400px;margin:0 auto}#gate h1{font:400 44px/1.05 var(--serif);margin:0 0 8px}#gate p{color:var(--dim);margin:0 0 22px;font-size:17px}#gate .btn{width:100%;margin-top:12px}
 .err{color:var(--alert)}#gate .err{margin-top:16px}.spin{color:var(--dim);padding:16px 0}
@@ -287,6 +300,7 @@ details.hid:not([open]){display:none}
 <main id="main"><div class="spin">Loading&hellip;</div></main>
 <div id="toasts" role="status" aria-live="polite"></div>
 <div id="mail" role="dialog" aria-modal="true" aria-label="Email"></div>
+<div id="prev" role="dialog" aria-modal="true" aria-label="Attachment"></div>
 <div id="ask" role="dialog" aria-modal="true" aria-label="Add or ask"></div>
 <nav class="tabbar" aria-label="Main">
 <button data-tab="today" class="on"><span class="ico"><svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.500" rx="2.500"/><path d="M8 3v4M16 3v4M3.500 10h17M8 14.500h4"/></svg><span class="badge"></span></span>Today</button>
@@ -1048,7 +1062,7 @@ const el = $('#mail'); el.classList.remove('on'); el.innerHTML = '';
 document.body.style.overflow = '';
 if(!fromHistory && history.state && history.state.mail) history.back();
 }
-window.addEventListener('popstate', function(){ if(MAIL) closeMail(true); });
+window.addEventListener('popstate', function(){ if(FILE) closePrev(true); else if(MAIL) closeMail(true); });
 function linkify(text){
 return esc(text).replace(/(https?:\/\/[^\s<>"']{4,})/g, function(u){
 const clean = u.replace(/[).,;]+$/, ''), tail = u.slice(clean.length);
@@ -1136,32 +1150,130 @@ try{ await api('archiveThread', {id:id}); toast('Archived'); closeMail(); }
 catch(e){ oops(e.message); }
 }
 /*
- * Attachments: photos open in the viewer; anything else is handed to the
- * phone's share sheet (Quick Look, Files, Books…) once it has downloaded —
- * iPhone needs a fresh tap for that, so the toast carries an Open button.
+ * Attachments open here as a preview: Excel, CSV, Word, PDF, photos and text.
+ * preview.js and the PDF reader load only when first needed. Anything else,
+ * and the original file, goes to the phone's share sheet (Quick Look, Files,
+ * Excel...). iPhone needs a fresh tap for that, which is the footer button.
  */
+let FILE = null;
 async function openAttachment(mi, ai){
 if(!MAIL) return;
-toast('Downloading attachment…');
-let r;
-try{ r = await api('attachment', {id:MAIL.id, m:mi, a:ai}); }
-catch(e){ oops(e.message); return; }
+const msg = (MAIL.messages||[]).filter(function(m){ return m.i===mi; })[0];
+const att = ((msg||{}).attachments||[]).filter(function(a){ return a.i===ai; })[0] || {};
+const P = FILE = {name:att.name||'Attachment', zoom:1, tabs:null, tab:0, urls:[], html:'<div class="spin">Opening the file&hellip;</div>'};
+history.pushState({prev:1}, '');
+drawPrev();
+try{
+const r = await api('attachment', {id:MAIL.id, m:mi, a:ai});
+if(FILE!==P) return;
 const bytes = Uint8Array.from(atob(r.data), function(c){ return c.charCodeAt(0); });
-const type = r.type || 'application/octet-stream';
-const blob = new Blob([bytes], {type:type});
-const url = URL.createObjectURL(blob);
-if(/^image\//.test(type)){ openLightbox(url); return; }
-let file = null;
-try{ file = new File([blob], r.name || 'attachment', {type:type}); }catch(e){}
-const show = function(){
-if(file && navigator.canShare && navigator.canShare({files:[file]})){
-navigator.share({files:[file], title:r.name}).catch(function(){});
-} else {
-const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.download = r.name || 'attachment';
-document.body.appendChild(a); a.click(); a.remove();
+P.name = r.name || P.name; P.type = r.type || 'application/octet-stream';
+P.blob = new Blob([bytes], {type:P.type});
+await loadPrev(P, bytes);
+}catch(e){
+if(FILE!==P) return;
+P.kind = ''; P.tabs = null;
+P.html = '<div class="card"><div class="empty">'+esc(P.blob ? prevWhy(e) : e.message)+'</div></div>';
 }
-};
-toast('Ready: ' + (r.name || 'attachment'), {action:{label:'Open', fn:show}});
+if(FILE===P) drawPrev();
+}
+function prevWhy(e){
+const m = String((e && e.message) || '');
+if(e && e.name==='PasswordException') return 'This PDF needs a password. Open the full file to enter it.';
+return /preview/.test(m) ? m + ' Open the full file instead.' : 'This file couldn\'t be previewed. Open the full file instead.';
+}
+async function loadPrev(P, bytes){
+const V = await import('/preview.js');
+P.V = V; P.kind = V.kindOf(P.name, P.type);
+const text = function(){ return new TextDecoder().decode(bytes); };
+const url = function(b, type){ const u = URL.createObjectURL(b instanceof Blob ? b : new Blob([b], {type:type})); P.urls.push(u); return u; };
+if(P.kind==='sheet'){ P.book = await V.openXlsx(bytes); if(P.book.names.length>1) P.tabs = P.book.names; await loadSheet(P); }
+else if(P.kind==='csv') P.html = '<div class="pvpaper">'+V.sheetHtml(V.readCsv(text(), /\.tsv$/i.test(P.name)?'\t':''))+'</div>';
+else if(P.kind==='doc') P.html = '<div class="pvpaper doc">'+await V.docxHtml(bytes, url)+'</div>';
+else if(P.kind==='text') P.html = '<div class="pvpaper text">'+esc(text().slice(0, 200000))+'</div>';
+else if(P.kind==='image') P.html = '<img class="pvimg" alt="" src="'+esc(url(P.blob))+'">';
+else if(P.kind==='pdf'){
+const lib = await import('/vendor/pdf/pdf.min.mjs');
+lib.GlobalWorkerOptions.workerSrc = '/vendor/pdf/pdf.worker.min.mjs';
+P.pdf = await lib.getDocument({data:bytes, useWasm:false, wasmUrl:'/vendor/pdf/'}).promise;
+P.sizes = [];
+for(let i=1;i<=P.pdf.numPages;i++){ const v = (await P.pdf.getPage(i)).getViewport({scale:1}); P.sizes.push(v.height/v.width); if(FILE!==P) return; }
+P.html = '<div class="pvpdf">'+P.sizes.map(function(x, i){ return '<div data-page="'+(i+1)+'" role="img" aria-label="Page '+(i+1)+' of '+P.sizes.length+'"></div>'; }).join('')+'</div>';
+}
+else P.html = '<div class="card"><div class="empty">There\'s no preview for this type of file. Open it in another app instead.</div></div>';
+}
+async function loadSheet(P){ P.html = '<div class="pvpaper">'+P.V.sheetHtml(await P.book.sheet(P.tab))+'</div>'; }
+async function prevTab(i){
+const P = FILE; if(!P || P.tab===i) return;
+P.tab = i; P.html = '<div class="spin">Opening the sheet&hellip;</div>'; drawPrev();
+try{ await loadSheet(P); }catch(e){ P.html = '<div class="card"><div class="empty">'+esc(prevWhy(e))+'</div></div>'; }
+if(FILE===P && P.tab===i) drawPrev();
+}
+function drawPrev(){
+const el = $('#prev'), P = FILE; if(!el || !P) return;
+const old = el.querySelector('.pvtabs'), x = old ? old.scrollLeft : 0;
+el.innerHTML = '<div class="phead"><button onclick="closePrev()" aria-label="Close">&times;</button><h2>'+esc(P.name)+'</h2></div>'
++ (P.tabs ? '<div class="pvtabs">'+P.tabs.map(function(n, i){ return '<button class="'+(i===P.tab?'on':'')+'"'+(i===P.tab?' aria-current="true"':'')+' onclick="prevTab('+i+')">'+esc(n)+'</button>'; }).join('')+'</div>' : '')
++ '<div class="pvbody" id="pvBody">'+P.html+'</div>'
++ (P.blob ? '<div class="mfoot"><button class="btn solid" onclick="sharePrev()">Open full file</button><span class="grow"></span>'
++ (P.kind ? '<button class="btn zoom" onclick="zoomPrev(-1)" aria-label="Smaller">&minus;</button><button class="btn zoom" onclick="zoomPrev(1)" aria-label="Bigger">+</button>' : '')+'</div>' : '');
+el.classList.add('on');
+const t = el.querySelector('.pvtabs'); if(t) t.scrollLeft = x;
+applyZoom();
+}
+function applyZoom(){
+const P = FILE, b = $('#pvBody'); if(!P || !b) return;
+const k = b.firstElementChild; if(!k) return;
+if(P.kind==='pdf') drawPages(P, b);
+else if(P.kind==='image') k.style.width = (P.zoom*100)+'%';
+else if(P.kind) k.style.zoom = P.zoom;
+}
+function zoomPrev(d){
+const P = FILE, b = $('#pvBody'); if(!P || !b) return;
+const was = P.zoom, steps = [.5,.65,.8,1,1.25,1.5,2,2.5,3];
+P.zoom = steps[Math.max(0, Math.min(steps.length-1, steps.indexOf(was)+d))];
+const f = P.zoom/was, x = b.scrollLeft, y = b.scrollTop;
+applyZoom(); b.scrollLeft = x*f; b.scrollTop = y*f;
+}
+/* PDF pages are drawn as they come near the screen and dropped once they're far off, to spare the phone's memory */
+function drawPages(P, box){
+if(P.io) P.io.disconnect();
+const w = Math.round((box.clientWidth-16)*P.zoom);
+P.io = new IntersectionObserver(function(list){ list.forEach(function(en){
+const d = en.target;
+if(!en.isIntersecting){ if(d._job) d._job.cancel(); d._job = null; const c = d.firstChild; if(c){ c.width = c.height = 0; c.remove(); } return; }
+if(d.firstChild) return;
+const c = document.createElement('canvas'); d.appendChild(c);
+P.pdf.getPage(+d.dataset.page).then(function(pg){
+if(FILE!==P || !c.isConnected) return;
+const one = pg.getViewport({scale:1}), dpr = Math.min(window.devicePixelRatio||1, 3);
+const s = Math.min(w*dpr/one.width, Math.sqrt(12e6/(one.width*one.height))), v = pg.getViewport({scale:s});
+c.width = Math.round(v.width); c.height = Math.round(v.height);
+d._job = pg.render({canvas:c, viewport:v}); return d._job.promise;
+}).catch(function(){});
+}); }, {root:box, rootMargin:'600px 0px'});
+box.querySelectorAll('[data-page]').forEach(function(d, i){
+if(d._job) d._job.cancel(); d._job = null; d.innerHTML = '';
+d.style.width = w+'px'; d.style.height = Math.round(w*P.sizes[i])+'px'; P.io.observe(d);
+});
+}
+function sharePrev(){
+const P = FILE; if(!P || !P.blob) return;
+let file = null;
+try{ file = new File([P.blob], P.name, {type:P.type}); }catch(e){}
+if(file && navigator.canShare && navigator.canShare({files:[file]})){ navigator.share({files:[file]}).catch(function(){}); return; }
+const u = URL.createObjectURL(P.blob), a = document.createElement('a');
+a.href = u; a.download = P.name; document.body.appendChild(a); a.click(); a.remove();
+setTimeout(function(){ URL.revokeObjectURL(u); }, 60000);
+}
+function closePrev(fromHistory){
+if(!FILE) return;
+if(!fromHistory && history.state && history.state.prev){ history.back(); return; }
+const P = FILE; FILE = null;
+if(P.io) P.io.disconnect();
+if(P.pdf) P.pdf.loadingTask.destroy().catch(function(){});
+P.urls.forEach(function(u){ URL.revokeObjectURL(u); });
+const el = $('#prev'); el.classList.remove('on'); el.innerHTML = '';
 }
 /* every Gmail link in the app opens the reader instead */
 document.addEventListener('click', function(e){

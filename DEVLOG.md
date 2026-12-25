@@ -83,3 +83,9 @@ The full devlog lives in the Claude project as `claude_devlog.md`. This copy hol
 - **Your own mail.** The City sends as Aidan.Avila@toronto.ca, Settings had aidanavila@toronto.ca, so your work mail counted as someone else's. `isMine` now ignores dots and +tags.
 - **Undo for events** only deletes events the app tagged as its own.
 - Tests: `tests/parse.test.mjs` (75 sentences); server 68; simulation 122. The server test no longer depends on the date it runs.
+
+## 25 December 2026: attachment previews
+Attachments in the email reader open as an in-app preview (`preview.js`, loaded
+on first use): Excel, CSV, Word, PDF, photos, text. Read on the phone; nothing
+is sent anywhere. `vendor/` holds SSF (number formats) and pdf.js. No preview
+for old `.xls`/`.doc`, PowerPoint, or files over 3 MB (engine limit).

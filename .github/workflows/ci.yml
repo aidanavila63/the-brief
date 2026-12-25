@@ -24,7 +24,9 @@ jobs:
           node tests/parse.test.mjs
           node tests/api.test.mjs
           node tests/actions.test.mjs
+          node tests/finn.test.mjs
+          node tests/preview.test.mjs
       - name: Syntax
         run: |
-          for f in api/*.js sw.js parse.js; do node --check "$f"; done
+          for f in api/*.js sw.js parse.js preview.js; do node --check "$f"; done
           sed -n '/^<script>/,/^<\/script>/p' index.html | sed '1d;$d' > /tmp/app.js && node --check /tmp/app.js
