@@ -49,7 +49,7 @@ const CFG = {
 };
 
 /* bump when the engine changes, so Settings can show the app is talking to the new one */
-const ENGINE_VERSION = '2026-12-25.r12';
+const ENGINE_VERSION = '2026-12-30.r13';
 
 const PROP = PropertiesService.getScriptProperties();
 const NOTION_TOKEN = () => PROP.getProperty('NOTION_TOKEN');
@@ -733,9 +733,11 @@ function nameOf(s) {
   const a = addrOf(s);
   return a ? a.split('@')[0] : '';
 }
-function addrList(s) {
-  return String(s || '').split(',').map(addrOf).filter(Boolean);
+/* names can hold commas ("Findlay, Scott" <…>), so split only outside quotes */
+function splitAddrs(s) {
+  return String(s || '').split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map(x => x.trim()).filter(Boolean);
 }
+function addrList(s) { return splitAddrs(s).map(addrOf).filter(Boolean); }
 
 /* does an address / display name match an entry like
    "scott findlay", "scottfindlay@toronto.ca", "toronto.ca" or "@toronto.ca" */
@@ -761,13 +763,34 @@ function onWorkDomain(addr, ctx) { return senderMatches(ctx.work, addr, ''); }
 const NOISE_FROM = /noreply|no-reply|no_reply|donotreply|do-not-reply|notifications?@|notification@|mailer@|mailer-daemon|automated|receipts?@|billing@|news@|newsletter|digest@|marketing@|promo|hello@|info@|updates?@|e\.ctfs|engage\.|email\./i;
 const NOISE_SUBJECT = /receipt|invoice|your order|order #|order confirm|streak|newsletter|unsubscribe|verify your|security alert|new sign-?in|welcome to|% off|\bsale\b|\bdeal\b|webinar|job alert|new jobs|jobs for you|digest|survey|password|subscription|stats|gold star|results are in|make your picks/i;
 
+/* out-of-office answers, and codes that are useless ten minutes later */
+const AUTO_REPLY = /^\s*(automatic reply|auto(matic)?[- ]?(reply|response)|out of (the )?office)\b/i;
+const LOGIN_CODE = /\b(login|log-?in|sign-?in|security|verification|one-?time) (code|passcode|password)\b/i;
+
 /* language that means someone is waiting on you — no bare "?" any more:
    marketing subjects ask questions all day long */
-const ASKING = /can you|could you|would you|will you|are you (able|available)|is anyone (able|available)|please (send|confirm|let|reply|advise|complete|fill|submit|sign|review|respond)|let me know|get back to me|\bconfirm\b|\brsvp\b|by (mon|tues?|wed|thur?s?|fri|sat|sun|tomorrow|today|end of|eod)|deadline|\bdue\b|waiting (on|for)|follow(ing)? up|need (you|your)|awaiting|request(ing)? (for|that)|your availability|reply by/i;
+const ASKING = /can you|could you|would you|will you|are you (able|available)|is anyone (able|available)|please (send|confirm|let|reply|advise|complete|fill|submit|sign|review|respond)|let me know|get back to me|\bconfirm\b|\brsvp\b|\bby ((mon|tue|tues|wed|weds|wednes|thu|thur|thurs|fri|sat|satur|sun)(day)?|tomorrow|today|end of|eod)\b|deadline|\bdue\b(?! to\b)|waiting (on|for)|follow(ing)? up|need (you|your)|awaiting|request(ing)? (for|that)|your availability|reply by/i;
 const QUESTION_TO_ME = /\?\s*$|\?\s*(thanks|thank you|cheers|best)/i;
 
 /* things that pay you, or stop paying you */
 const IMPORTANT = /\bEOI\b|expression of interest|shift|coverage|schedule|payroll|timesheet|pay stub|payment due|minimum payment|past due|overdue|availability|relief list/i;
+
+/*
+ * Only what the sender wrote: cut at the first sign of quoted history. The
+ * "On … wrote:" line often wraps onto a second line, so it may span lines.
+ * If nothing is left (a bare forward), the whole text is returned.
+ */
+const QUOTE_STARTS = [
+  /(^|\n)[ \t>]*On\s(?=[^\n]*\d)[\s\S]{0,250}?\bwrote:/, /(^|\n)-{2,}\s*Original Message\s*-{2,}/i,
+  /(^|\n)_{6,}\s*\n/, /(^|\n)[ \t*]*From:[^\n]+\n+[ \t*]*(Sent|Date):/i, /(^|\n)-- ?\n/, /\nSent from my /i
+];
+function ownWords(text) {
+  const all = String(text || '').replace(/\r/g, '');
+  let cut = all.length;
+  QUOTE_STARTS.forEach(re => { const i = all.search(re); if (i !== -1 && i < cut) cut = i; });
+  const own = all.slice(0, cut).split('\n').filter(l => !/^\s*>/.test(l)).join('\n').trim();
+  return own || all;
+}
 
 /*
  * The first thing someone actually said, without the greeting, the quoted
@@ -775,9 +798,7 @@ const IMPORTANT = /\bEOI\b|expression of interest|shift|coverage|schedule|payrol
  * email is about.
  */
 function gistOf(body, subject) {
-  let t = String(body || '').replace(/\r/g, '');
-  const cut = t.search(/\n\s*On .{0,120}wrote:|-----Original Message-----|\n\s*From: .+\n|\n_{6,}|\n-- \n|\nSent from my/i);
-  if (cut > 0) t = t.slice(0, cut);
+  let t = ownWords(body);
   t = t.replace(/^\s*>.*$/gm, ' ')
        .replace(/https?:\/\/\S+/g, ' ')
        .replace(/\s+/g, ' ').trim();
@@ -808,8 +829,12 @@ function describeThread(raw, ctx) {
   const work = !fromMe && (onWorkDomain(fromAddr, ctx) || workRecipient);
   const vip = !fromMe && senderMatches(ctx.vip, fromAddr, fromName);
   const muted = !fromMe && senderMatches(ctx.muted, fromAddr, fromName);
-  const automated = NOISE_FROM.test(fromAddr) || headerBulk;
-  const bulk = !work && !vip && (tab !== 'primary' || automated);
+  // a reply in a conversation you've written in is a person, even from info@…
+  const talking = !!raw.mineInThread && !headerBulk;
+  const automated = headerBulk || (NOISE_FROM.test(fromAddr) && !talking);
+  const bulk = !work && !vip && !talking && (tab !== 'primary' || automated);
+  // a forward's point is what was forwarded; anything else is judged on its own words
+  const said = /^\s*(fwd?|fw)\s*:/i.test(raw.subject || '') ? String(raw.body || '') : ownWords(raw.body);
   const direct = meIn(to);
   const ccOnly = !direct && meIn(cc);
   const m = {
@@ -833,9 +858,11 @@ function describeThread(raw, ctx) {
     work: work,
     vip: vip,
     muted: muted,
+    talking: talking,
+    autoReply: AUTO_REPLY.test(raw.subject || '') || /auto-replied/i.test(raw.autoSubmitted || ''),
     automated: automated,
     bulk: bulk,
-    snippet: String(raw.body || '').slice(0, 420).replace(/\s+/g, ' '),
+    snippet: said.replace(/\s+/g, ' ').trim().slice(0, 420),
     gist: gistOf(raw.body, raw.subject)
   };
   m.hiring = isHiring(m);
@@ -847,11 +874,13 @@ function describeThread(raw, ctx) {
 function isNoise(m) {
   if (m.muted) return 'muted sender';
   if (m.fromMe) return 'you spoke last';
+  if (m.autoReply) return 'out-of-office reply';
+  if (LOGIN_CODE.test(m.subject)) return 'one-time code';
   if (m.hiring) return '';
   if (m.work || m.vip) return '';
   if (m.bulk && MONEY_DUE.test(m.subject)) return '';     // a bill still matters
   if (m.bulk) return 'bulk (' + (m.tab !== 'primary' ? m.tab + ' tab' : 'mailing list') + ')';
-  if (NOISE_FROM.test(m.fromAddr) || NOISE_SUBJECT.test(m.subject)) return 'automated';
+  if (!m.talking && (NOISE_FROM.test(m.fromAddr) || NOISE_SUBJECT.test(m.subject))) return 'automated';
   return '';
 }
 
@@ -903,6 +932,7 @@ function tierOf(m) {
 
   if (m.hiring) return { tier: 'Must know', why: 'hiring — read this today', hiring: true };
   if (m.muted) return { tier: null, why: 'muted' };
+  if (APPLIED_RE.test(subj) && HIRING_RE.test(text)) return { tier: 'Good to see', why: 'application received' };
 
   if (m.bulk) {
     return MONEY_DUE.test(subj) ? { tier: 'Remember', why: 'bill or statement' } : { tier: null, why: 'bulk' };
@@ -911,6 +941,7 @@ function tierOf(m) {
   if (EOI_RE.test(subj)) return { tier: 'Good to see', why: 'internal job posting' };
 
   if (m.coverage) {
+    if (shiftPassed(m)) return { tier: null, why: 'that shift has passed' };
     const settled = CONFIRMED.test(snip);
     return {
       tier: settled ? null : 'Good to see',
@@ -919,13 +950,16 @@ function tierOf(m) {
     };
   }
 
-  if (MONEY_DUE.test(subj) || (!m.bulk && MONEY_DUE.test(snip))) {
+  // "balance", "renew" and "expires" turn up in ordinary sentences, so the
+  // body needs plainer words than the subject does, and work mail isn't a bill
+  if (!m.work && (MONEY_DUE.test(subj) || BILL_IN_BODY.test(snip))) {
     return { tier: 'Remember', why: 'bill or statement' };
   }
 
   const asks = ASKING.test(text) || (m.direct && QUESTION_TO_ME.test(snip));
+  if (m.work && STAFF_SIDE.test(text)) return { tier: 'Must know', why: 'work — interviews you are helping run' };
   if ((m.work || m.vip) && AFFECTS_ME.test(text)) {
-    return { tier: 'Must know', why: (m.vip ? 'VIP' : 'work') + ' — concerns you directly' };
+    return { tier: 'Must know', why: (m.vip ? 'VIP' : 'work') + ' — concerns you directly' + (asks ? ', asks something' : '') };
   }
   if ((m.vip && asks) || (m.work && asks && !m.bcc)) {
     return { tier: 'Must know', why: (m.vip ? 'VIP' : 'work') + ' — asks something' };
@@ -1023,7 +1057,6 @@ function describeThreads(threads, tabs) {
   return threads.map((th, i) => {
     const m = describeThread(readThread(th, all[i], tabs, ctx), ctx);
     m._thread = th;
-    m._firstMs = all[i][0].getDate().getTime();
     return m;
   });
 }
@@ -1034,7 +1067,12 @@ function getInbox() {
     .split(',').map(s => s.trim()).filter(Boolean);
   const scope = '(' + ['in:inbox'].concat(labels.map(l => 'label:"' + l + '"')).join(' OR ') + ') newer_than:2d';
   const tabs = tabSets(scope, 100);
-  const threads = GmailApp.search(scope + ' -category:promotions -category:social -category:forums', 0, 60);
+  // Gmail sometimes puts a City of Toronto mailing in Promotions: work and VIP
+  // domains are read whichever tab they landed in
+  const ctx = senderContext();
+  const always = ctx.work.concat(ctx.vip).map(x => x.replace(/^@/, '')).filter(x => /^[\w.@+-]+$/.test(x) && x.indexOf('.') !== -1);
+  const threads = GmailApp.search(scope + ' {(-category:promotions -category:social -category:forums)' +
+    always.map(x => ' from:' + x).join('') + '}', 0, 60);
   return describeThreads(threads, tabs).map(m => { delete m._thread; return m; });
 }
 
@@ -1713,7 +1751,7 @@ function bridge(p) {
  */
 function cleanBody(text) {
   let t = String(text || '').replace(/\r/g, '');
-  const cuts = [/\n\s*On [^\n]{0,200}wrote:\s*\n/, /\n-{2,}\s*Original Message\s*-{2,}/i,
+  const cuts = [/\n\s*On\s(?=[^\n]*\d)[\s\S]{0,250}?\bwrote:\s*\n/, /\n-{2,}\s*Original Message\s*-{2,}/i,
     /\n_{5,}\s*\nFrom: /, /\nFrom: [^\n]+\n(Sent|Date): /];
   cuts.forEach(re => { const m = t.search(re); if (m > 0) t = t.slice(0, m); });
   t = t.split('\n').filter(l => !/^\s*>/.test(l)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -1827,8 +1865,7 @@ function findPeople(q) {
   if (!threads.length) return [];
   GmailApp.getMessagesForThreads(threads).forEach(msgs => msgs.forEach(m => {
     const wrote = isMine(addrOf(m.getFrom()), ctx);
-    // names can hold commas, so split only where an address ends
-    [m.getFrom(), m.getTo(), m.getCc()].join(',').split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).forEach(x => {
+    splitAddrs([m.getFrom(), m.getTo(), m.getCc()].join(',')).forEach(x => {
       const a = addrOf(x), n = nameOf(x);
       if (!/@/.test(a) || isMine(a, ctx) || NOISE_FROM.test(a)) return;
       if (!words.every(w => (n + ' ' + a).toLowerCase().indexOf(w) !== -1)) return;
@@ -2798,40 +2835,84 @@ function renderHtml(r, data) {
 
 /* ═══════════════════ tiers ═══════════════════ */
 
-const CONFIRMED = /\b(approved|confirmed|i confirm|sounds good|shift change is approved|coded (it )?(for|as) pel|all set|thank you for arranging)\b/i;
-const COVERAGE_RE = /shift (coverage|swap)|cover(ing|age|ege)\b|cover (my|a|the|this|for)\b|\bPEL\b|swapping shifts|\bshift swap\b|pick ?up (my|a|this|the) shift|anyone (able|available) to (work|cover)|\b(LG|PIC|INST|APA) (shift|needed|coverage)|lifeguards? needed/i;
+const CONFIRMED = /\b(approved|confirmed|i confirm|sounds good|shift change is approved|(has|have) been (covered|filled)|(shift|this) is (now )?(covered|filled)|you have been awarded|no longer need(ed)? coverage|coded (it )?(for|as) pel|all set|thank you for arranging)\b/i;
+const COVERAGE_RE = /shift (coverage|swap)|\bcover(ing|age|ege)\b|\bcover (my|a|the|this|for)\b|\bshifts? (to be |have been |has been )?covered\b|\b(LG|PIC|INST|APA|guard) relief\b|\brelief (needed|for (my |an? )?(LG|PIC|INST|APA|guard)\b)|\bPEL\b|swapping shifts|\bshift swap\b|pick ?up (my|a|this|the) shift|anyone (able|available) to (work|cover)|\b(LG|PIC|INST|APA) (shift|needed|coverage)|lifeguards? needed/i;
 const EOI_RE = /\bEOI\b|expression of interest/i;
-const DEADLINE_RE = /\bby (mon|tues?|wed|thur?s?|fri|sat|sun)\w*\b|\bby (the )?\d{1,2}(st|nd|rd|th)?\b|\bdue (on |date )?\w+ ?\d{0,2}|\bbefore \w+ \d{1,2}|\bdeadline\b|payment due|minimum payment|expir(es|ing)/i;
+const DEADLINE_RE = /\bby (mon|tue|tues|wed|weds|wednes|thu|thur|thurs|fri|sat|satur|sun)(day)?\b|\bby (the )?\d{1,2}(st|nd|rd|th)?\b|\bdue (?!to\b)(on |date )?\w+ ?\d{0,2}|\bbefore \w+ \d{1,2}|\bdeadline\b|payment due|minimum payment|expir(es|ing)/i;
+const BILL_IN_BODY = /payment (is )?due|minimum payment|amount (owing|due)|balance (is )?(due|owing)|statement is (ready|available)|\binvoice\b/i;
 const AFFECTS_ME = /staffing|position|posting|opportunit|assignment|training|in-?service|certificat|recertif|payroll|pay rate|schedule|availability|relief list|policy|mandatory|required|must complete|permit|\bquest\b|exam\b|evaluation|performance review/i;
 const MONEY_DUE = /statement|payment (is )?due|minimum payment|amount owing|balance|invoice|renew(s|al|ing)?|expir(es|ing)/i;
 
-/* a rough date out of "by Thursday", "due Aug 3", "payment due June 3" */
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 const MONTHNAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
-function deadlineIn(text) {
-  const t = String(text || '').toLowerCase();
-  let m = t.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\.? (\d{1,2})/);
-  if (m) {
-    const mo = MONTHNAMES.indexOf(m[1]) + 1, d = parseInt(m[2], 10);
-    const now = new Date();
-    let y = now.getFullYear();
-    const cand = new Date(y, mo - 1, d);
-    if (cand < now) y += 1;
-    return fmt(new Date(y, mo - 1, d), 'yyyy-MM-dd');
-  }
-  m = t.match(/by (mon|tues?|wed|thur?s?|fri|sat|sun)\w*/);
-  if (m) {
-    const want = WEEKDAYS.findIndex(w => w.indexOf(m[1].slice(0, 3)) === 0);
-    if (want >= 0) {
-      const d = new Date();
-      let add = (want - d.getDay() + 7) % 7;
-      if (add === 0) add = 7;
-      d.setDate(d.getDate() + add);
-      return fmt(d, 'yyyy-MM-dd');
+const MONTH_RX = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const DAY_RX = '(mon|tue|tues|wed|weds|wednes|thu|thur|thurs|fri|sat|satur|sun)(?:day)?';
+
+/* midnight on the day a moment falls in */
+function dayOf(ms) { const d = new Date(ms || Date.now()); d.setHours(0, 0, 0, 0); return d; }
+
+/*
+ * Every "Dec 21", "December 21, 2026" or "21 December" in a text, in order.
+ * Without a year it means the nearest one to when the email was sent: "Dec 4"
+ * in a mail from Dec 10 was last week, not eleven months from now.
+ */
+function datesIn(text, sentMs) {
+  const t = String(text || ''), sent = dayOf(sentMs), out = [];
+  const add = (index, len, mon, day, year) => {
+    if (out.some(o => index < o.index + o.len && o.index < index + len)) return;
+    const mo = MONTHNAMES.indexOf(mon.slice(0, 3).toLowerCase()), d = parseInt(day, 10);
+    if (d < 1 || d > 31) return;
+    let y = year ? parseInt(year, 10) : sent.getFullYear();
+    if (!year) {
+      const gap = (new Date(y, mo, d) - sent) / 86400000;
+      if (gap < -180) y++; else if (gap > 270) y--;
     }
+    const date = new Date(y, mo, d);
+    if (date.getMonth() === mo) out.push({ index: index, len: len, date: date });
+  };
+  let m;
+  const a = new RegExp('\\b' + MONTH_RX + '\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?![\\d:])(?:,?\\s+(20\\d\\d)\\b)?', 'gi');
+  while ((m = a.exec(t))) add(m.index, m[0].length, m[1], m[2], m[3]);
+  const b = new RegExp('\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?' + MONTH_RX + '\\b(?:,?\\s+(20\\d\\d)\\b)?', 'gi');
+  while ((m = b.exec(t))) add(m.index, m[0].length, m[2], m[1], m[3]);
+  return out.sort((x, y) => x.index - y.index);
+}
+
+/* the first such weekday after the day the email was sent */
+function weekdayAfter(name, sentMs) {
+  const want = WEEKDAYS.findIndex(w => w.indexOf(String(name).toLowerCase().slice(0, 3)) === 0);
+  const d = dayOf(sentMs);
+  return addDays(d, ((want - d.getDay() + 7) % 7) || 7);
+}
+
+/* the date something is due, or '' — never one that has already gone by */
+function deadlineIn(text, sentMs) {
+  const t = String(text || ''), today = dayOf();
+  const ahead = datesIn(t, sentMs).filter(h => h.date >= today);
+  // "by / due / before <date>" beats a date that is merely mentioned
+  const cued = ahead.find(h => /\b(by|due|before|deadline|until|no later than)\b[^.!?]{0,18}$/i.test(t.slice(0, h.index)));
+  if (cued) return fmt(cued.date, 'yyyy-MM-dd');
+  const m = t.match(new RegExp('\\bby (?:(tomorrow)|(today|tonight|eod|end of day)|' + DAY_RX + ')\\b', 'i'));
+  if (m) {
+    const d = m[1] ? addDays(dayOf(sentMs), 1) : m[2] ? dayOf(sentMs) : weekdayAfter(m[3], sentMs);
+    if (d >= today) return fmt(d, 'yyyy-MM-dd');
   }
-  return '';
+  return ahead.length ? fmt(ahead[0].date, 'yyyy-MM-dd') : '';
+}
+
+/* a coverage request whose day is over: "tonight" sent yesterday, or a dated one now past */
+function shiftPassed(m) {
+  if (!m.dateMs) return false;
+  const today = dayOf(), sent = dayOf(m.dateMs), subj = String(m.subject || '');
+  const dated = datesIn(subj, m.dateMs);
+  if (dated.length) return dated.every(h => h.date < today) && !/\d\s*(-|–|to|&|and)\s*\d/.test(subj);
+  if (m.count > 1) return false;     // "tonight" may date from an earlier message
+  const text = subj + ' ' + (m.snippet || '');
+  if (new RegExp('\\b(tomorrow|tmrw?|' + DAY_RX + ')\\b', 'i').test(text)) {
+    return /\b(tomorrow|tmrw?)\b/i.test(text) && !new RegExp('\\b' + DAY_RX + '\\b', 'i').test(text) && addDays(sent, 1) < today;
+  }
+  return /\b(tonight|today|this (morning|afternoon|evening))\b/i.test(text) && sent < today;
 }
 
 /* ═══════════════════ the attention register ═══════════════════ */
@@ -2934,6 +3015,7 @@ function attentionRowForThread(threadId) {
       id: p.id,
       status: ((p.properties.Status || {}).select || {}).name || '',
       msgCount: (p.properties.MsgCount || {}).number || 0,
+      tier: ((p.properties.Tier || {}).select || {}).name || '',
       clearedAt: ((p.properties['Cleared at'] || {}).date || {}).start || ''
     };
   } catch (e) { Logger.log('attention lookup failed: ' + e); return null; }
@@ -2954,6 +3036,7 @@ function attentionRowsForThreads(ids) {
         id: p.id,
         status: ((p.properties.Status || {}).select || {}).name || '',
         msgCount: (p.properties.MsgCount || {}).number || 0,
+        tier: ((p.properties.Tier || {}).select || {}).name || '',
         clearedAt: ((p.properties['Cleared at'] || {}).date || {}).start || ''
       };
     });
@@ -2969,6 +3052,7 @@ function syncAttention(classified, noiseIds) {
   open = open.filter(o => o.status === 'Open');
   const noise = {};
   (noiseIds || []).forEach(id => { noise[id] = true; });
+  classified.forEach(c => { if (!c.tier) noise[c.id] = true; });   // settled since it was filed
 
   // 1. clear the ones you've dealt with
   const today = fmt(new Date(), 'yyyy-MM-dd');
@@ -3037,7 +3121,7 @@ function syncAttention(classified, noiseIds) {
       Gist:   { rich_text: [{ text: { content: String(c.gist || '').slice(0, 300) } }] },
       From:   { rich_text: [{ text: { content: String(c.fromName || '').slice(0, 120) } }] }
     };
-    const dl = deadlineIn((c.subject || '') + ' ' + (c.snippet || ''));
+    const dl = deadlineIn((c.subject || '') + ' ' + (c.snippet || ''), c.dateMs);
     if (dl) props.Deadline = { date: { start: dl } };
 
     if (!existing) {
@@ -3048,7 +3132,16 @@ function syncAttention(classified, noiseIds) {
       return;
     }
 
-    if (existing.status === 'Open') return;   // already sitting there
+    if (existing.status === 'Open') {
+      // already there; if someone has written since, show the latest message
+      if ((c.count || 1) <= existing.msgCount) return;
+      const upd = { Why: props.Why, Gist: props.Gist, From: props.From, MsgCount: props.MsgCount };
+      if (props.Deadline) upd.Deadline = props.Deadline;
+      if (c.tier === 'Must know') upd.Tier = props.Tier;   // up, never down
+      try { notion('pages/' + existing.id, 'patch', { properties: upd }); }
+      catch (e) { Logger.log('could not refresh: ' + e); }
+      return;
+    }
 
     // Seen in the app can't count messages, so it stamps the time instead:
     // only a message newer than that brings the item back
@@ -3112,38 +3205,20 @@ const MEETING_RE = /\bmeeting\b|\bmeet\b|\bsit down\b|\bcatch up\b|\bdiscuss(ion
 const FAR_OFF = /\b(in|about|roughly|just)?\s*\d+\s*(week|month)s?\b|\bcountdown\b|\bweeks? (away|to go|from now|out)\b|\bmonths? (away|to go|from now|out)\b|\bnext (month|year)\b|\bsave the date\b|\bregistration (opens|closes)\b|\bearly bird\b/i;
 
 /* a date AND a clock time, or nothing */
-function meetingTimeIn(text) {
+function meetingTimeIn(text, sentMs) {
   const t = String(text || '').replace(/\s+/g, ' ');
   const now = new Date();
-  let y = now.getFullYear(), mo = null, day = null;
-
-  let m = t.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?![\d:])/i);
-  if (m) { mo = MONTHNAMES.indexOf(m[1].toLowerCase()) + 1; day = parseInt(m[2], 10); }
-  if (mo === null) {
-    m = t.match(/(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*/i);
-    if (m) { day = parseInt(m[1], 10); mo = MONTHNAMES.indexOf(m[2].toLowerCase()) + 1; }
-  }
-
-  let base = null, explicit = false;
-  if (mo !== null && day) {
-    let cand = new Date(y, mo - 1, day);
-    if (cand < new Date(now.getTime() - 86400000)) cand = new Date(y + 1, mo - 1, day);
-    base = cand;
+  let m, base = null, explicit = false;
+  const named = datesIn(t, sentMs);
+  if (named.length) {
+    const next = named.find(h => h.date >= dayOf());
+    if (!next) return null;                // every date in it has gone by
+    base = next.date;
     explicit = true;                       // a named month and day is unambiguous
   } else if (/\btomorrow\b/i.test(t)) {
-    base = addDays(now, 1);
-  } else {
-    m = t.match(/\b(mon|tues?|wed|thur?s?|fri|sat|sun)[a-z]*\b/i);
-    if (m) {
-      const want = WEEKDAYS.findIndex(w => w.indexOf(m[1].toLowerCase().slice(0, 3)) === 0);
-      if (want >= 0) {
-        const d = new Date(now);
-        let add = (want - d.getDay() + 7) % 7;
-        if (add === 0) add = 7;
-        d.setDate(d.getDate() + add);
-        base = d;
-      }
-    }
+    base = addDays(dayOf(sentMs), 1);      // the sender's tomorrow, not the reader's
+  } else if ((m = t.match(new RegExp('\\b' + DAY_RX + '\\b', 'i')))) {
+    base = weekdayAfter(m[1], sentMs);
   }
   if (!base) return null;
 
@@ -3165,6 +3240,7 @@ function meetingTimeIn(text) {
   if (h > 23 || mi > 59) return null;
 
   const start = new Date(base.getFullYear(), base.getMonth(), base.getDate(), h, mi);
+  if (start < now) return null;
 
   // an explicit end, else an hour
   let end = new Date(start.getTime() + 60 * 60000);
@@ -3228,7 +3304,7 @@ function syncProposals(classified) {
     if (known[c.id]) return;
     const text = (c.subject || '') + ' ' + (c.snippet || '');
     if (!MEETING_RE.test(text)) return;
-    const when = meetingTimeIn(text);
+    const when = meetingTimeIn(text, c.dateMs);
     if (!when) return;                       // no clear date and time, so no guess
 
     try {
@@ -3464,15 +3540,18 @@ function waitingOn(todayIso) {
 
   let threads = [];
   try {
-    threads = GmailApp.search('in:sent -in:chats newer_than:60d', 0, 60);
+    threads = GmailApp.search('in:sent -in:chats -to:' + CFG.email + ' newer_than:60d older_than:' + Math.max(1, minDays - 1) + 'd', 0, 60);
+    // -to: yourself matters: the briefs are sent mail too, and used to fill this list
   } catch (e) { Logger.log('sent search failed: ' + e); return []; }
 
-  const byWho = {};
+  if (!threads.length) return [];
 
-  threads.forEach(th => {
-    let msgs;
-    try { msgs = th.getMessages(); } catch (e) { return; }
-    if (!msgs.length) return;
+  const byWho = {};
+  const all = GmailApp.getMessagesForThreads(threads);   // one call, not one per thread
+
+  threads.forEach((th, i) => {
+    const msgs = all[i];
+    if (!msgs || !msgs.length) return;
     const last = msgs[msgs.length - 1];
     if (!isMine(addrOf(last.getFrom()), ctx)) return;   // they answered already
 
@@ -3482,10 +3561,7 @@ function waitingOn(todayIso) {
 
     // Only the part you actually wrote — strip the quoted history below it,
     // or every reply inherits the question someone else asked.
-    let mine = last.getPlainBody().replace(/\s+/g, ' ');
-    const cut = mine.search(/On .{0,80}wrote:|-----Original Message-----|^>|From: /i);
-    if (cut > 0) mine = mine.slice(0, cut);
-    mine = mine.slice(0, 700).trim();
+    const mine = ownWords(last.getPlainBody()).replace(/https?:\/\/\S+/g, ' ').replace(/\s+/g, ' ').slice(0, 700).trim();
 
     // speaking last only counts if you asked for something
     if (!ASKING.test(mine) && mine.indexOf('?') === -1) return;
@@ -3498,11 +3574,9 @@ function waitingOn(todayIso) {
     // who are we waiting on: first recipient that isn't you
     const to = (last.getTo() || '') + ',' + (last.getCc() || '');
     let who = '';
-    to.split(',').forEach(addr => {
-      const a = addr.trim();
-      if (!a || isMine(addrOf(a), ctx) || who) return;
-      const named = a.match(/^"?([^"<]+?)"?\s*</);
-      who = named ? named[1].trim() : a.replace(/[<>]/g, '');
+    splitAddrs(to).forEach(a => {
+      if (who || isMine(addrOf(a), ctx)) return;
+      who = /</.test(a) ? nameOf(a) : addrOf(a);
     });
     if (!who) return;
 
@@ -3527,6 +3601,7 @@ function waitingOn(todayIso) {
  * Settings:
  *   sort_mode         on | preview | off       (default on)
  *   sort_every_hours  1, 2, 4, 6, 8 or 12      (default 1)
+ *   sort_after_hours  how old mail is before it is sorted  (default 24)
  *
  * Never touched, whatever the rules say:
  *   starred mail · anything you've written in (a conversation) · hiring mail ·
@@ -3542,17 +3617,18 @@ function waitingOn(todayIso) {
  *   undoSortLabel — moves one label's threads back to the inbox
  */
 
-const NEVER_TOUCH = /verification|verify your|security code|sign-?in (code|link)|one-?time (code|password)|\b2fa\b|two-factor|reset your password|confirm your (email|account)|suspicious|unusual (sign|activity)|was this you|new device|login attempt/i;
+const NEVER_TOUCH = /verification|verify your|security code|sign-?in (code|link)|one-?time (code|password)|\b2fa\b|two-factor|reset your password|confirm your (email|account)|suspicious|unusual (sign|activity)|was this you|new device|login attempt|security alert|new sign-?in|login code|password (was |has been )?(changed|reset)|recovery (email|phone)/i;
 
 const MONEY_MOVED_RE = /thank you for your payment|payment (received|confirm|posted|processed)|payment was received|thanks for your payment|has been (successfully )?deposited|e-?transfer.*(deposited|accepted|sent)|you('ve| have) (sent|received) (money|\$)|direct deposit/i;
 const STATEMENT_RE = /statement|payment (is )?due|minimum payment|balance|credit card|overdraft|credit score|bill is ready|e-?bill/i;
-const BANK_FROM = /canadiantire|ctfs|triangle|\brbc\b|royalbank|ib\.rbc|scotiabank|tangerine|\btd\b|tdbank|cibc|bmo\b|simplii|interac|clearscore|wealthsimple|eq ?bank|koho/i;
-const RECEIPT_FROM = /receipts?@|billing@|orders?@|invoices?@|payments?@|paypal|xsolla|shopify|squareup|square\.com|txn-email|no_reply@email\.apple|forms@|stripe|uber\.com|doordash|skip(the)?dishes/i;
+const BANK_FROM = /canadiantire|ctfs|triangle|\brbc\b|royalbank|ib\.rbc|scotiabank|tangerine|\btd\b|tdbank|cibc|bmo\b|simplii|\binterac\b|clearscore|wealthsimple|eq ?bank|koho/i;
+const RECEIPT_FROM = /receipts?@|billing@|orders?@|invoices?@|payments?@|paypal|xsolla|shopify|squareup|[@.]square\.com|txn-email|no_reply@email\.apple|forms@|stripe|[@.]uber\.com|doordash|skip(the)?dishes/i;
+const OFFER_RE = /\d+% off|explore new|\bdeals?\b|\bsale\b|free delivery|\bpromo\b/i;
 const RECEIPT_SUBJ = /receipt|invoice|your order|order (#|conf|number)|payment (received|confirm)|purchase|you were billed|transaction|subscription (renew|confirm)|thank you for your (order|purchase)|reçu|\$\d+(\.\d\d)? ?(cad|usd)/i;
 const JOBS_FROM = /linkedin|indeed|glassdoor|ziprecruiter|workopolis|jobbank|monster|jobs?@|jobalerts|talent\.com|eluta|simplyhired/i;
-const STREAKS_FROM = /duolingo|chess\.com|yousician|habitica|strava|headspace|calm\.com|fitbit|myfitnesspal|nike|peloton/i;
-const SOCIAL_FROM = /nextdoor|facebook|facebookmail|instagram|meetup|pinterest|snapchat|tiktok|twitter|x\.com|reddit|discord|bereal|google-maps-noreply|maps-noreply/i;
-const GAMES_FROM = /espn|espnmail|fantasy|playstation|xbox|nintendo|steam|epicgames|pokemon|niantic|ea\.com/i;
+const STREAKS_FROM = /duolingo|chess\.com|yousician|habitica|strava|headspace|[@.]calm\.com|fitbit|myfitnesspal|nike|peloton/i;
+const SOCIAL_FROM = /nextdoor|facebook|facebookmail|instagram|meetup|pinterest|snapchat|tiktok|twitter|[@.]x\.com|reddit|discord|bereal|google-maps-noreply|maps-noreply/i;
+const GAMES_FROM = /espn|espnmail|fantasy|playstation|xbox|nintendo|steam|epicgames|pokemon|niantic|[@.]ea\.com/i;
 const DEV_FROM = /github|vercel|supabase|notion\.so|mail\.notion|netlify|cloudflare|cloudplatform|google cloud|firebase|anthropic|openai|figma/i;
 const ACCOUNT_RE = /account (data|activity|update|will be deleted|security)|shared some google account data|privacy policy|terms of (service|use) update|your data|access to your account|password (changed|updated)/i;
 const NEWS_SUBJ = /newsletter|digest|weekly round|this week in|top stories|bulletin|what'?s new|edition|monthly update/i;
@@ -3563,14 +3639,15 @@ const SHIFT_RE = /\bEOI\b|expression of interest|shift (available|offer|opportun
  * function of the thread. Order matters — specific before general.
  */
 const SORT_RULES = [
-  { label: 'Db/Briefs',      archive: true, olderThanDays: 3, own: true,
+  { label: 'Db/Briefs',      archive: true, own: true,
     when: m => m.fromMe && /^(Today|Tomorrow)\s*[·\-]|^Week ending/.test(m.subject) },
   { label: 'Db/Muted',       archive: true,  when: m => m.muted },
   { label: 'Db/Work',        archive: false, when: m => m.work || m.coverage },
   { label: 'Db/Jobs/Shifts', archive: false, when: m => SHIFT_RE.test(m.subject) },
   { label: 'Db/Banking',     archive: true,  when: m => MONEY_MOVED_RE.test(m.subject) },
-  { label: 'Db/Banking',     archive: false, when: m => BANK_FROM.test(m.fromAddr) || (m.bulk && STATEMENT_RE.test(m.subject)) },
-  { label: 'Db/Receipts',    archive: true,  when: m => RECEIPT_FROM.test(m.fromAddr) || (m.automated && RECEIPT_SUBJ.test(m.subject)) },
+  { label: 'Db/Banking',     archive: false, when: m => (BANK_FROM.test(m.fromAddr) && (m.tab !== 'promotions' || STATEMENT_RE.test(m.subject))) ||
+                                                 (m.bulk && STATEMENT_RE.test(m.subject)) },
+  { label: 'Db/Receipts',    archive: true,  when: m => (RECEIPT_FROM.test(m.fromAddr) && !OFFER_RE.test(m.subject)) || (m.automated && RECEIPT_SUBJ.test(m.subject)) },
   { label: 'Db/Accounts',    archive: false, when: m => m.automated && ACCOUNT_RE.test(m.subject) },
   { label: 'Db/Jobs/Alerts', archive: true,  when: m => JOBS_FROM.test(m.fromAddr) },
   { label: 'Db/Streaks',     archive: true,  when: m => STREAKS_FROM.test(m.fromAddr) },
@@ -3584,8 +3661,7 @@ const SORT_RULES = [
 ];
 
 /* what to do with one described thread — pure, so it can be tested */
-function sortDecision(m, opts) {
-  opts = opts || {};
+function sortDecision(m) {
   if (m.starred) return { skip: 'starred' };
   if (NEVER_TOUCH.test(m.subject)) return { skip: 'security or sign-in mail' };
   if (m.hiring) return { skip: 'hiring' };
@@ -3594,15 +3670,14 @@ function sortDecision(m, opts) {
     const r = SORT_RULES[i];
     if (!r.own && m.mineInThread) return { skip: 'you wrote in this thread' };
     if (!r.when(m)) continue;
-    if (r.olderThanDays) {
-      const age = ((opts.now || Date.now()) - (m._firstMs || 0)) / 86400000;
-      if (age < r.olderThanDays) return { skip: 'too new for ' + r.label };
-    }
     const archive = typeof r.archive === 'function' ? !!r.archive(m) : !!r.archive;
     return { label: r.label, archive: archive };
   }
   return { skip: 'no rule' };
 }
+
+/* how long mail stays put before it is sorted: Settings → sort_after_hours, default 24 */
+function sortWaitSeconds() { return Math.max(0, setNum('sort_after_hours', 24)) * 3600; }
 
 function sortMode() {
   const v = String(setText('sort_mode', 'on')).toLowerCase().trim();
@@ -3610,6 +3685,7 @@ function sortMode() {
 }
 
 const LABEL_CACHE = {};
+const HOURLY = {};   // threads the sort has already read this run, for hiringWatch
 function labelFor(name) {
   if (!LABEL_CACHE[name]) LABEL_CACHE[name] = GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
   return LABEL_CACHE[name];
@@ -3631,6 +3707,7 @@ function applySort(plan, preview) {
 }
 
 function sortThreads(threads, scope, preview) {
+  if (!threads.length) return { plan: [], tally: {}, skipped: {}, kept: 0 };   // a quiet hour: skip six searches
   const tabs = tabSets(scope, 500);
   const starred = {};
   try { GmailApp.search(scope + ' is:starred', 0, 200).forEach(t => { starred[t.getId()] = true; }); } catch (e) {}
@@ -3642,6 +3719,9 @@ function sortThreads(threads, scope, preview) {
   for (let i = 0; i < threads.length; i += 50) {
     describeThreads(threads.slice(i, i + 50), tabs).forEach(m => {
       m.starred = !!starred[m.id];
+      HOURLY[m.id] = m;
+      // a newer message restarts the wait; the run a day after it picks the thread up
+      if (m.dateMs > Date.now() - sortWaitSeconds() * 1000) { skipped['under a day old'] = (skipped['under a day old'] || 0) + 1; return; }
       if (keptByYou[m.id]) { skipped['kept by you'] = (skipped['kept by you'] || 0) + 1; return; }
       const d = sortDecision(m);
       if (d.skip) { skipped[d.skip] = (skipped[d.skip] || 0) + 1; return; }
@@ -3669,12 +3749,13 @@ function sortInbox() {
       return;
     }
     const preview = mode === 'preview';
-    // only threads with a message since the last run (10 minutes overlap),
-    // instead of re-reading two days of inbox every hour
+    // Mail is sorted once it is a day old, so each run reads the hour that
+    // has just turned 24 hours old (10 minutes overlap), not the newest mail
     const last = Number(PROP.getProperty('SORT_LAST_EPOCH') || 0);
-    const startedEpoch = Math.floor(Date.now() / 1000);
-    const scope = !PROP.getProperty('SORT_FIRST_DONE') ? 'in:inbox newer_than:14d'
-      : (last && startedEpoch - last < 3 * 86400) ? 'in:inbox after:' + (last - 600) : 'in:inbox newer_than:2d';
+    const startedEpoch = Math.floor(Date.now() / 1000), wait = sortWaitSeconds();
+    const from = !PROP.getProperty('SORT_FIRST_DONE') || !last ? startedEpoch - 14 * 86400
+      : Math.max(last - 600, startedEpoch - 14 * 86400);
+    const scope = 'in:inbox after:' + (from - wait) + ' before:' + (startedEpoch - wait);
     const threads = GmailApp.search(scope, 0, 300);
     Logger.log(preview ? '=== PREVIEW — nothing will change ===' : '=== sorting %s threads ===', threads.length);
     const out = sortThreads(threads, scope, preview);
@@ -3684,10 +3765,30 @@ function sortInbox() {
       PROP.setProperty('SORT_FIRST_DONE', '1');
       PROP.setProperty('SORT_LAST_EPOCH', String(startedEpoch));
       recordSort(out.tally);
+      safe(fileOldBriefs, 0);
     }
     safe(hiringWatch, null);
     safe(refreshTodayEvents, null);
   });
+}
+
+/*
+ * Every brief sent before today is filed under Db/Briefs, by the first sort
+ * after midnight; only today's stay in the inbox.
+ */
+function fileOldBriefs() {
+  const today = fmt(new Date(), 'yyyy-MM-dd'), midnight = dayOf().getTime();
+  if (PROP.getProperty('BRIEFS_FILED') === today) return 0;
+  const list = GmailApp.search('in:inbox -is:starred -label:Db/Kept before:' + Math.floor(midnight / 1000) +
+    ' from:' + CFG.email + ' to:' + CFG.email + ' {subject:Today subject:Tomorrow subject:"Week ending"}', 0, 500)
+    .filter(t => /^(Today|Tomorrow)\s*·|^Week ending/.test(t.getFirstMessageSubject() || '') &&
+                 t.getLastMessageDate().getTime() < midnight);
+  for (let i = 0; i < list.length; i += 100) {
+    labelFor('Db/Briefs').addToThreads(list.slice(i, i + 100));
+    GmailApp.moveThreadsToArchive(list.slice(i, i + 100));
+  }
+  PROP.setProperty('BRIEFS_FILED', today);
+  return list.length;
 }
 
 /*
@@ -3930,7 +4031,7 @@ function habitNudge() {
 }
 
 function previewSort() {
-  const scope = 'in:inbox newer_than:14d';
+  const scope = 'in:inbox newer_than:14d before:' + (Math.floor(Date.now() / 1000) - sortWaitSeconds());
   const threads = GmailApp.search(scope, 0, 300);
   const out = sortThreads(threads, scope, true);
   Logger.log('--- would file: %s', JSON.stringify(out.tally));
@@ -4004,7 +4105,7 @@ function sortBacklog() {
   for (let t = 0; t < tabsOrder.length; t++) {
     const tab = tabsOrder[t];
     while (Date.now() - started < BACKLOG_MS) {
-      const scope = 'in:inbox category:' + tab + ' older_than:2d -label:Db/Kept';
+      const scope = 'in:inbox category:' + tab + ' older_than:2d -label:Db/Kept -is:starred';
       const offset = state.skipOffset[tab] || 0;
       const threads = GmailApp.search(scope, offset, 100);
       if (!threads.length) break;
@@ -4013,6 +4114,8 @@ function sortBacklog() {
       const plan = [];
       let left = 0;
       describeThreads(threads, tabs).forEach(m => {
+        // -is:starred still finds a thread with one unstarred message
+        m.starred = safe(() => m._thread.hasStarredMessages(), false);
         const d = sortDecision(m);
         if (d.skip || !d.archive) { left++; if (!d.skip) plan.push({ m: m, d: d }); return; }
         plan.push({ m: m, d: d });
@@ -4073,17 +4176,22 @@ function hiringWatch() {
   const last = Number(PROP.getProperty('HIRING_LAST_EPOCH') || 0), nowEpoch = Math.floor(Date.now() / 1000);
   const since = (last && nowEpoch - last < 86400) ? 'after:' + (last - 600) : 'newer_than:1d';
   const threads = GmailApp.search(since + ' -in:sent -category:promotions -category:social', 0, 50);
-  PROP.setProperty('HIRING_LAST_EPOCH', String(nowEpoch));
-  if (!threads.length) return;
+  if (!threads.length) { PROP.setProperty('HIRING_LAST_EPOCH', String(nowEpoch)); return; }
   let seen = {};
   try { seen = JSON.parse(PROP.getProperty('HIRING_SEEN') || '{}'); } catch (e) {}
   const ctx = senderContext();
-  const all = GmailApp.getMessagesForThreads(threads);
-  threads.forEach((th, i) => {
-    if (seen[th.getId()]) return;
-    const m = describeThread(readThread(th, all[i], null, ctx), ctx);
-    if (!m.hiring || m.fromMe) return;
-    seen[th.getId()] = fmt(new Date(), 'yyyy-MM-dd');
+  // the sort has just read most of these; only fetch what it didn't
+  const fresh = threads.filter(th => !HOURLY[th.getId()]);
+  if (fresh.length) {
+    const all = GmailApp.getMessagesForThreads(fresh);
+    fresh.forEach((th, i) => { HOURLY[th.getId()] = describeThread(readThread(th, all[i], null, ctx), ctx); });
+  }
+  threads.forEach(th => {
+    const id = th.getId(), m = HOURLY[id];
+    // "date|messages": a second message in the same thread is news too
+    const before = seen[id] ? Number(String(seen[id]).split('|')[1] || m.count) : 0;
+    if (m.count <= before || !m.hiring || m.fromMe) return;
+    seen[id] = fmt(new Date(), 'yyyy-MM-dd') + '|' + m.count;
     pushApp('Hiring — ' + (m.fromName || 'new email'), m.subject, '/?view=today', 'hiring', 'hiring-' + m.id);
     Logger.log('hiring push: %s', m.subject);
   });
@@ -4091,6 +4199,7 @@ function hiringWatch() {
   const cutoff = fmt(addDays(new Date(), -30), 'yyyy-MM-dd');
   Object.keys(seen).forEach(k => { if (seen[k] < cutoff) delete seen[k]; });
   PROP.setProperty('HIRING_SEEN', JSON.stringify(seen));
+  PROP.setProperty('HIRING_LAST_EPOCH', String(nowEpoch));   // last, so a failed run is read again
 }
 
 /*
@@ -4456,9 +4565,16 @@ function checkLifesavingSociety() {
  */
 const HIRING_RE = /\binterview\b|\bshortlist(ed)?\b|\byour application\b|application (status|update|received)|invite you to|invitation to (attend|interview)|assessment (centre|center|day)|\bCPAT\b|physical (test|assessment)|conditional offer|next stage|proceed to the next|recruitment (process|update)|hiring (process|update)/i;
 
+/* "we got your application" is not an invitation; interviews you help run are work */
+const APPLIED_RE = /^\s*(re:\s*)?(thank(s| you) for (submitting|applying|your application)|(your )?application (received|submitted)|we('ve| have) received your application)/i;
+const MOVED_ON = /\binterview\b|shortlist|invite you|invitation|next (stage|step)|assessment|\bCPAT\b|physical test|conditional offer|proceed/i;
+const STAFF_SIDE = /\bnew hire interviews\b|\bround of interviews\b|\binterview panel\b/i;
+
 function isHiring(m) {
   const text = String(m.subject || '') + ' ' + String(m.snippet || '');
   if (!HIRING_RE.test(text)) return false;
+  if (m.work && STAFF_SIDE.test(text)) return false;
+  if (APPLIED_RE.test(m.subject || '') && !MOVED_ON.test(text)) return false;
   // job-board blasts are not invitations
   if (/job alert|new jobs|jobs for you|recommended for you|unsubscribe/i.test(text)) return false;
   return true;

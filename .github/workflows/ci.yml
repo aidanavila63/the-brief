@@ -18,7 +18,7 @@ jobs:
       - name: Signed email buttons, quiet evenings, AI cap
         run: node engine/tests/links.test.cjs
       - name: Whole engine against a fake Gmail, Calendar and Notion
-        run: node engine/tests/sim.test.cjs
+        run: node engine/tests/sim.test.cjs && node engine/tests/december.test.cjs
       - name: Server checks
         run: |
           node tests/parse.test.mjs

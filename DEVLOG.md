@@ -95,3 +95,8 @@ Emails on Today are read ahead together (`openThreads`, engine `threads`), and
 an open email's first two files. In memory only, never marks mail read. The
 engine keeps your addresses cached for 30 minutes instead of asking Notion on
 every open. Works with an r11 engine, just without reading ahead.
+
+## 30 Dec 2026 — email accuracy (engine r13, engine only)
+- Rules fixed against real mail from 9 to 30 Dec; the cases are in `engine/tests/december.test.cjs`, clock frozen. Pass it a path to test another copy of the engine.
+- Everything is judged on `ownWords()` (quoted history removed). Dates go through `datesIn()`, relative to when the email was sent. Never match a month or domain without a boundary (`ea.com` matched davidstea.com).
+- Mail is sorted once it is 24 h old (`sort_after_hours`; a new reply restarts the wait). Briefs from before today are filed by the first sort after midnight.

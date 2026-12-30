@@ -301,6 +301,12 @@ run('evening brief runs', () => E.eveningBrief());
 ok(/^Tomorrow · /.test((mails[mails.length - 1] || {}).subject || ''), 'evening email sent');
 
 /* 3. sorting + capture */
+run('sort with only new mail', () => E.sortInbox());
+ok(!labels['Db/Streaks'], 'mail under a day old is left alone');
+// the rest of this file sorts straight away, so the fixtures needn't be old
+pageOf('ccce8886191f44b2b85f5a4ebe6b33a3', { Name: { title: [{ text: { content: 'sort_after_hours' } }] }, 'Number value': { number: 0 } });
+E.resetSettings();
+delete props.SORT_FIRST_DONE; delete props.SORT_LAST_EPOCH;
 run('sortInbox runs', () => E.sortInbox());
 ok(labels['Db/Captured'] && labels['Db/Captured'].threads.cap1, 'forwarded email captured and labelled');
 const capTask = Object.values(pages).find(p => txtOf(p.properties.Name) === 'Parking pass renewals');

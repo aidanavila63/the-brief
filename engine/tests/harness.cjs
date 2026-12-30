@@ -1,8 +1,14 @@
 // Loads engine/Code.gs in Node with stand-ins for the Apps Script services,
 // so the pure parts (rules, sorting decisions, the free brief) can be tested.
 const fs = require('fs'), vm = require('vm'), path = require('path');
-module.exports = function load(settings) {
-  settings = settings || {};
+module.exports = function load(settings, opts) {
+  settings = settings || {}; opts = opts || {};
+  // opts.now freezes the clock; opts.code loads another copy of the engine
+  const RealDate = global.Date;
+  const Date = !opts.now ? RealDate : class extends RealDate {
+    constructor(...a) { if (a.length) super(...a); else super(opts.now); }
+    static now() { return new RealDate(opts.now).getTime(); }
+  };
   const props = { WEB_SECRET: 'test-secret-123', WEB_APP_URL: 'https://script.example/exec' };
   const rows = Object.keys(settings).map(k => ({ properties: {
     Name: { title: [{ plain_text: k }] }, Value: { rich_text: [{ plain_text: String(settings[k]) }] },
@@ -30,7 +36,8 @@ module.exports = function load(settings) {
     GmailApp: {}, ScriptApp: {}, MailApp: {}, HtmlService: {}, ContentService: {}
   };
   vm.createContext(ctx);
-  const code = fs.readFileSync(path.join(__dirname, '..', 'Code.gs'), 'utf8');
-  vm.runInContext(code + '\n;this.__x = { describeThread, senderContext, tierOf, isNoise, isMine, sortDecision, triage, gistOf, siteIn, buildPlainBrief, threadLink, scoreThread, COVERAGE_RE, actionLink, signedLink, linkStatus, isQuietDay, aiOverBudget, captureAddress, weatherNudge };', ctx);
+  const code = fs.readFileSync(opts.code || path.join(__dirname, '..', 'Code.gs'), 'utf8');
+  vm.runInContext(code + '\n;this.__x = { describeThread, senderContext, tierOf, isNoise, isMine, sortDecision, triage, gistOf, siteIn, buildPlainBrief, threadLink, scoreThread, COVERAGE_RE, actionLink, signedLink, linkStatus, isQuietDay, aiOverBudget, captureAddress, weatherNudge, deadlineIn, meetingTimeIn, cleanBody };', ctx);
+  ctx.__x.ctx = ctx;
   return ctx.__x;
 };
